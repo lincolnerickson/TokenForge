@@ -533,13 +533,57 @@ def apply_dome_to_faces(faces, dome_type, dome_height_mm,
     return faces
 
 
+def apply_ring_to_faces(faces, ring_width_mm, ring_height_mm, mirror_bottom=False):
+    """Add a raised edge ring (like a coin rim) to mesh vertices.
+
+    The ring sits at the perimeter with a rounded cross-section profile.
+    Call AFTER dome so the ring follows the dome contour.
+    """
+    if ring_width_mm <= 0 or ring_height_mm <= 0 or faces.shape[0] == 0:
+        return faces
+
+    _, edge_dist_mm = _xy_edge_dist(faces)
+    z = faces[:, :, 2]
+    z_min, z_max = z.min(), z.max()
+
+    # Ring zone: from the edge inward by ring_width_mm
+    in_ring = edge_dist_mm < ring_width_mm
+
+    # Normalized position within ring: 0 at outer edge, 1 at inner edge
+    ring_t = np.clip(edge_dist_mm / ring_width_mm, 0, 1)
+
+    # Rounded profile: rises with quarter-circle at outer edge,
+    # flat top in the middle, drops with quarter-circle at inner edge.
+    chamfer_frac = 0.25  # 25% of ring width is rounded on each side
+    outer_t = np.clip(ring_t / chamfer_frac, 0, 1)
+    inner_t = np.clip((1.0 - ring_t) / chamfer_frac, 0, 1)
+    # Quarter-circle rounding
+    outer_round = np.sqrt(np.clip(2 * outer_t - outer_t ** 2, 0, 1))
+    inner_round = np.sqrt(np.clip(2 * inner_t - inner_t ** 2, 0, 1))
+    ring_profile = np.minimum(outer_round, inner_round)
+
+    bump = ring_height_mm * ring_profile
+
+    if mirror_bottom:
+        sign = np.where(z >= 0, 1.0, -1.0)
+        faces[:, :, 2] = np.where(in_ring, z + sign * bump, z)
+    else:
+        is_top = z > (z_min + 0.01)
+        faces[:, :, 2] = np.where(in_ring & is_top, z + bump, z)
+
+    return faces
+
+
 
 def depth_to_stl(depth_array, height_div_width=0.5, max_dimension=512, alpha=None,
                  base_height=2.0, smooth_sigma=0.0, invert=False,
                  grid_cols=1, grid_rows=1, mirror_bottom=False,
                  edge_taper=3, depth_contrast=0.0,
                  normalize_tokens=False, peak_clip=100,
-                 mirror_flip=False, output_width_mm=0):
+                 mirror_flip=False, output_width_mm=0,
+                 emboss_map=None, emboss_depth=0.0,
+                 emboss_invert=False, emboss_smooth=0.0,
+                 ring_width_mm=0):
     """Convert a 2D depth array to a solid, watertight STL mesh.
 
     Fully vectorized with numpy. Produces a closed solid with top relief
@@ -812,6 +856,57 @@ def depth_to_stl(depth_array, height_div_width=0.5, max_dimension=512, alpha=Non
         if relief_bot is not None:
             relief_bot = relief_bot * chamfer_factor
 
+    # --- Emboss relief from uploaded image ---
+    if emboss_map is not None and emboss_depth > 0:
+        emb = emboss_map.astype(np.float32)
+        # Resize to match relief
+        if emb.shape != relief.shape:
+            emb = cv2.resize(emb, (w, h), interpolation=cv2.INTER_AREA)
+        if emboss_invert:
+            emb = emb.max() - emb
+        # Normalize to 0-1
+        e_min, e_max = emb.min(), emb.max()
+        if e_max > e_min:
+            emb = (emb - e_min) / (e_max - e_min)
+        else:
+            emb = np.zeros_like(emb)
+        if emboss_smooth > 0:
+            ks = int(np.ceil(emboss_smooth * 3)) * 2 + 1
+            emb = cv2.GaussianBlur(emb, (ks, ks), emboss_smooth)
+        # Mask to alpha and scale to fit inside ring if configured
+        if alpha is not None:
+            if ring_width_mm > 0 and output_width_mm > 0:
+                ring_width_px = ring_width_mm / output_width_mm * w
+                # Find bounding box of interior (inside the ring)
+                inner_mask = dist_inside >= ring_width_px
+                inner_rows = np.where(inner_mask.any(axis=1))[0]
+                inner_cols = np.where(inner_mask.any(axis=0))[0]
+                if inner_rows.size > 0 and inner_cols.size > 0:
+                    iy0, iy1 = inner_rows[0], inner_rows[-1] + 1
+                    ix0, ix1 = inner_cols[0], inner_cols[-1] + 1
+                    ih, iw = iy1 - iy0, ix1 - ix0
+                    # Resize emboss to fit the interior bounding box
+                    emb_fit = cv2.resize(emb, (iw, ih), interpolation=cv2.INTER_AREA)
+                    # Place into full-size array
+                    emb = np.zeros((h, w), dtype=np.float32)
+                    emb[iy0:iy1, ix0:ix1] = emb_fit
+                # Zero outside interior
+                emb[~inner_mask] = 0
+            emb[alpha == 0] = 0
+        # Convert emboss_depth from mm to mesh units
+        # relief is in mesh units; after output_width_mm scaling, 1 mesh unit = output_width_mm/w mm
+        if output_width_mm > 0:
+            mm_per_unit = output_width_mm / w
+            emb_mesh = emboss_depth / mm_per_unit
+        else:
+            emb_mesh = emboss_depth
+        # Apply chamfer taper to emboss too so it fades at edges
+        if alpha is not None and 'chamfer_factor' in dir():
+            emb = emb * chamfer_factor
+        relief = relief + emb * emb_mesh
+        if relief_bot is not None:
+            relief_bot = relief_bot - emb * emb_mesh
+
     # --- Sub-pixel boundary smoothing ---
     # Shift boundary vertex positions from integer pixel coords to lie on
     # the smooth alpha contour, eliminating sawtooth staircase artifacts.
@@ -972,6 +1067,7 @@ last_depth = {}
 last_alpha = {}
 last_luminance = {}
 last_bg_removed = {}  # RGBA image after background removal
+last_emboss = {}  # grayscale emboss heightmap per session
 session_last_access = {}  # session_id -> timestamp
 depth_store_lock = threading.Lock()
 
@@ -990,6 +1086,7 @@ def touch_session(session_id):
         last_alpha.pop(sid, None)
         last_luminance.pop(sid, None)
         last_bg_removed.pop(sid, None)
+        last_emboss.pop(sid, None)
         session_last_access.pop(sid, None)
     if expired:
         import gc
@@ -1154,6 +1251,41 @@ def upload_original():
     with depth_store_lock:
         last_luminance[session_id] = gray.astype(np.float32)
     return jsonify(uploaded=True, shape=list(gray.shape))
+
+
+@app.route("/api/upload_emboss", methods=["POST"])
+def upload_emboss():
+    """Upload an image to use as emboss/relief heightmap on the token surface."""
+    if "image" not in request.files:
+        return jsonify(error="No image uploaded"), 400
+    file = request.files["image"]
+    file_bytes = np.frombuffer(file.read(), np.uint8)
+    raw = cv2.imdecode(file_bytes, cv2.IMREAD_UNCHANGED)
+    if raw is None:
+        return jsonify(error="Could not decode image"), 400
+    if raw.ndim == 3 and raw.shape[2] == 4:
+        gray = cv2.cvtColor(raw[:, :, :3], cv2.COLOR_BGR2GRAY)
+    elif raw.ndim == 3:
+        gray = cv2.cvtColor(raw, cv2.COLOR_BGR2GRAY)
+    else:
+        gray = raw
+    session_id = request.form.get("session_id", "default")
+    touch_session(session_id)
+    with depth_store_lock:
+        last_emboss[session_id] = gray.astype(np.float32)
+    # Return preview
+    preview_uri = numpy_to_data_uri(gray)
+    return jsonify(uploaded=True, shape=list(gray.shape), preview=preview_uri)
+
+
+@app.route("/api/clear_emboss", methods=["POST"])
+def clear_emboss():
+    """Remove the emboss image for this session."""
+    session_id = request.form.get("session_id", "default")
+    touch_session(session_id)
+    with depth_store_lock:
+        last_emboss.pop(session_id, None)
+    return jsonify(cleared=True)
 
 
 @app.route("/api/separate_layers", methods=["POST"])
@@ -1590,10 +1722,19 @@ def generate_stl():
     output_width_mm = float(request.form.get("output_width_mm", 0))
     token_thickness_mm = float(request.form.get("token_thickness_mm", 0))
 
+    # Emboss params
+    emboss_depth_mm = float(request.form.get("emboss_depth", 0))
+    emboss_invert = request.form.get("emboss_invert", "0") == "1"
+    emboss_smooth = float(request.form.get("emboss_smooth", 0))
+    # Ring params
+    ring_width_mm = float(request.form.get("ring_width", 0))
+    ring_height_mm = float(request.form.get("ring_height", 0))
+
     with depth_store_lock:
         depth = last_depth.get(session_id)
         alpha = last_alpha.get(session_id)
         luminance = last_luminance.get(session_id)
+        emboss = last_emboss.get(session_id)
     if depth is None:
         return jsonify(error="No depth map available. Generate a depth map first."), 400
 
@@ -1642,7 +1783,10 @@ def generate_stl():
                          normalize_tokens=normalize_tokens,
                          peak_clip=peak_clip,
                          mirror_flip=mirror_flip,
-                         output_width_mm=output_width_mm)
+                         output_width_mm=output_width_mm,
+                         emboss_map=emboss, emboss_depth=emboss_depth_mm,
+                         emboss_invert=emboss_invert, emboss_smooth=emboss_smooth,
+                         ring_width_mm=ring_width_mm)
 
     # Scale Z to match requested token thickness in mm
     if token_thickness_mm > 0 and faces.shape[0] > 0:
@@ -1656,6 +1800,11 @@ def generate_stl():
     # Apply dome bump AFTER z-scaling: adds extra height at center
     if dome_type in ('cosine', 'gaussian') and dome_height_mm > 0:
         faces = apply_dome_to_faces(faces, dome_type, dome_height_mm,
+                                    mirror_bottom=mirror_bottom)
+
+    # Apply raised edge ring AFTER dome so it follows the dome contour
+    if ring_width_mm > 0 and ring_height_mm > 0:
+        faces = apply_ring_to_faces(faces, ring_width_mm, ring_height_mm,
                                     mirror_bottom=mirror_bottom)
 
     _t_save = _time.time()
@@ -1696,11 +1845,17 @@ def generate_stl_split():
     mirror_flip = request.form.get("mirror_flip", "0") == "1"
     output_width_mm = float(request.form.get("output_width_mm", 0))
     token_thickness_mm = float(request.form.get("token_thickness_mm", 0))
+    emboss_depth_mm = float(request.form.get("emboss_depth", 0))
+    emboss_invert = request.form.get("emboss_invert", "0") == "1"
+    emboss_smooth = float(request.form.get("emboss_smooth", 0))
+    ring_width_mm = float(request.form.get("ring_width", 0))
+    ring_height_mm = float(request.form.get("ring_height", 0))
 
     with depth_store_lock:
         depth_full = last_depth.get(session_id)
         alpha_full = last_alpha.get(session_id)
         luminance = last_luminance.get(session_id)
+        emboss = last_emboss.get(session_id)
     if depth_full is None:
         return jsonify(error="No depth map available."), 400
 
@@ -1756,7 +1911,10 @@ def generate_stl_split():
                     edge_taper=edge_taper, depth_contrast=depth_contrast,
                     normalize_tokens=False, peak_clip=peak_clip,
                     mirror_flip=False,
-                    output_width_mm=cell_width_mm)
+                    output_width_mm=cell_width_mm,
+                    emboss_map=emboss, emboss_depth=emboss_depth_mm,
+                    emboss_invert=emboss_invert, emboss_smooth=emboss_smooth,
+                         ring_width_mm=ring_width_mm)
 
                 def _scale_z(f, is_mirrored=False):
                     if token_thickness_mm > 0 and f.shape[0] > 0:
@@ -1766,6 +1924,9 @@ def generate_stl_split():
                             f[:,:,2] = z_min + (f[:,:,2] - z_min) * (token_thickness_mm / z_range)
                     if dome_type in ('cosine', 'gaussian') and dome_height_mm > 0:
                         f = apply_dome_to_faces(f, dome_type, dome_height_mm,
+                                                mirror_bottom=is_mirrored)
+                    if ring_width_mm > 0 and ring_height_mm > 0:
+                        f = apply_ring_to_faces(f, ring_width_mm, ring_height_mm,
                                                 mirror_bottom=is_mirrored)
                     return f
 
@@ -2084,6 +2245,14 @@ input[type=file] { display: none; }
           <input type="number" id="stlDomeHeight" value="1.0" min="0" max="20" step="0.1" style="background:#0f172a; border:1px solid #334155; border-radius:8px; color:#e2e8f0; padding:8px 12px; font-size:14px; width:70px;">
         </div>
         <div class="control-group">
+          <label>Ring Width (mm)</label>
+          <input type="number" id="stlRingWidth" value="0" min="0" max="10" step="0.1" style="background:#0f172a; border:1px solid #334155; border-radius:8px; color:#e2e8f0; padding:8px 12px; font-size:14px; width:70px;">
+        </div>
+        <div class="control-group">
+          <label>Ring Height (mm)</label>
+          <input type="number" id="stlRingHeight" value="0" min="0" max="5" step="0.05" style="background:#0f172a; border:1px solid #334155; border-radius:8px; color:#e2e8f0; padding:8px 12px; font-size:14px; width:70px;">
+        </div>
+        <div class="control-group">
           <label>Grid Columns</label>
           <input type="number" id="stlGridCols" value="1" min="1" max="10" step="1" style="background:#0f172a; border:1px solid #334155; border-radius:8px; color:#e2e8f0; padding:8px 12px; font-size:14px; width:60px;">
         </div>
@@ -2154,6 +2323,40 @@ input[type=file] { display: none; }
         <button class="btn" id="stlBtn" onclick="downloadSTL()">Download STL</button>
         <button class="btn" id="stlSplitBtn" onclick="downloadSTLSplit()" style="background:#4ade80; color:#0f172a;">Download Split (1 per token)</button>
       </div>
+
+      <!-- Emboss Image Section -->
+      <div style="margin-top:16px; border-top:1px solid #334155; padding-top:16px;">
+        <h4 style="font-size:14px; color:#94a3b8; margin-bottom:10px;">Surface Emboss (optional)</h4>
+        <div style="display:flex; gap:12px; align-items:center; flex-wrap:wrap;">
+          <input type="file" id="embossFile" accept="image/*" style="display:none;" onchange="uploadEmboss()">
+          <button class="btn" onclick="document.getElementById('embossFile').click()" style="background:#818cf8;">Upload Emboss Image</button>
+          <button class="btn-outline" id="clearEmbossBtn" onclick="clearEmboss()" style="display:none;">Clear</button>
+          <img id="embossPreview" style="display:none; max-height:60px; border-radius:4px; border:1px solid #334155;">
+        </div>
+        <div id="embossControls" style="display:none; margin-top:12px; flex-wrap:wrap; gap:16px; align-items:end;">
+          <div class="control-group">
+            <label>Emboss Depth (mm)</label>
+            <input type="number" id="embossDepth" value="0.3" min="0" max="5" step="0.05" style="background:#0f172a; border:1px solid #334155; border-radius:8px; color:#e2e8f0; padding:8px 12px; font-size:14px; width:70px;">
+          </div>
+          <div class="control-group">
+            <label>Invert</label>
+            <select id="embossInvert" style="background:#0f172a; border:1px solid #334155; border-radius:8px; color:#e2e8f0; padding:8px 12px; font-size:14px;">
+              <option value="0" selected>No (light=raised)</option>
+              <option value="1">Yes (dark=raised)</option>
+            </select>
+          </div>
+          <div class="control-group">
+            <label>Smoothing</label>
+            <select id="embossSmooth" style="background:#0f172a; border:1px solid #334155; border-radius:8px; color:#e2e8f0; padding:8px 12px; font-size:14px;">
+              <option value="0" selected>None</option>
+              <option value="1">Light</option>
+              <option value="2">Medium</option>
+              <option value="4">Heavy</option>
+            </select>
+          </div>
+        </div>
+      </div>
+
       <p style="font-size:12px; color:#64748b; margin-top:10px;">Detail Blend mixes the original image's brightness into the depth map for sharper surface detail.</p>
 
       <!-- Presets -->
@@ -2490,6 +2693,11 @@ function buildSTLFormData() {
   fd.append('smooth_sigma', document.getElementById('stlSmooth').value);
   fd.append('dome_type', document.getElementById('stlDomeType').value);
   fd.append('dome_height', document.getElementById('stlDomeHeight').value);
+  fd.append('ring_width', document.getElementById('stlRingWidth').value);
+  fd.append('ring_height', document.getElementById('stlRingHeight').value);
+  fd.append('emboss_depth', document.getElementById('embossDepth').value);
+  fd.append('emboss_invert', document.getElementById('embossInvert').value);
+  fd.append('emboss_smooth', document.getElementById('embossSmooth').value);
   fd.append('grid_cols', document.getElementById('stlGridCols').value);
   fd.append('grid_rows', document.getElementById('stlGridRows').value);
   fd.append('mirror_bottom', document.getElementById('stlMirror').value);
@@ -2531,6 +2739,33 @@ function buildSTLFormData() {
     fd.append('peak_clip', document.getElementById('stlPeakClip').value);
   }
   return fd;
+}
+
+async function uploadEmboss() {
+  const file = document.getElementById('embossFile').files[0];
+  if (!file) return;
+  const fd = new FormData();
+  fd.append('image', file);
+  fd.append('session_id', sessionId);
+  try {
+    const resp = await fetch('/api/upload_emboss', {method:'POST', body:fd});
+    const data = await resp.json();
+    if (data.error) { alert(data.error); return; }
+    document.getElementById('embossPreview').src = data.preview;
+    document.getElementById('embossPreview').style.display = 'inline-block';
+    document.getElementById('clearEmbossBtn').style.display = 'inline-block';
+    document.getElementById('embossControls').style.display = 'flex';
+  } catch(e) { alert('Upload failed: ' + e); }
+}
+
+async function clearEmboss() {
+  const fd = new FormData();
+  fd.append('session_id', sessionId);
+  await fetch('/api/clear_emboss', {method:'POST', body:fd});
+  document.getElementById('embossPreview').style.display = 'none';
+  document.getElementById('clearEmbossBtn').style.display = 'none';
+  document.getElementById('embossControls').style.display = 'none';
+  document.getElementById('embossFile').value = '';
 }
 
 async function downloadSTL() {
@@ -2679,7 +2914,7 @@ async function separateLayers() {
 
 // --- Presets (localStorage) ---
 const STL_FIELDS = ['stlRatio','stlBase','stlSmooth','stlMaxDim','stlInvert',
-                    'stlDomeType','stlDomeHeight','stlGridCols','stlGridRows','stlNormTokens','stlMirror','stlMirrorFlip','stlEdgeTaper','stlContrast','stlDetailBlend','stlPeakClip','stlTokenThickness','stlUnits','stlWidthMm'];
+                    'stlDomeType','stlDomeHeight','stlRingWidth','stlRingHeight','embossDepth','embossInvert','embossSmooth','stlGridCols','stlGridRows','stlNormTokens','stlMirror','stlMirrorFlip','stlEdgeTaper','stlContrast','stlDetailBlend','stlPeakClip','stlTokenThickness','stlUnits','stlWidthMm'];
 const PRESET_KEY = 'depthmap_stl_presets';
 
 function getPresets() {
