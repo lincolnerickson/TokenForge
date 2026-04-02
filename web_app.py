@@ -622,6 +622,7 @@ def depth_to_stl(depth_array, height_div_width=0.5, max_dimension=512, alpha=Non
                  mirror_flip=False, output_width_mm=0,
                  emboss_map=None, emboss_depth=0.0,
                  emboss_invert=False, emboss_smooth=0.0,
+                 emboss_scale=100, emboss_offset_x=0, emboss_offset_y=0,
                  ring_width_mm=0):
     """Convert a 2D depth array to a solid, watertight STL mesh.
 
@@ -897,10 +898,7 @@ def depth_to_stl(depth_array, height_div_width=0.5, max_dimension=512, alpha=Non
 
     # --- Emboss relief from uploaded image ---
     if emboss_map is not None and emboss_depth > 0:
-        emb = emboss_map.astype(np.float32)
-        # Resize to match relief
-        if emb.shape != relief.shape:
-            emb = cv2.resize(emb, (w, h), interpolation=cv2.INTER_AREA)
+        emb = np.flipud(emboss_map.astype(np.float32))
         if emboss_invert:
             emb = emb.max() - emb
         # Normalize to 0-1
@@ -909,28 +907,75 @@ def depth_to_stl(depth_array, height_div_width=0.5, max_dimension=512, alpha=Non
             emb = (emb - e_min) / (e_max - e_min)
         else:
             emb = np.zeros_like(emb)
+        # Crop to non-zero content (subject only, excluding BG-removed zeros)
+        nz_mask = emb > 0.01
+        nz_rows = np.where(nz_mask.any(axis=1))[0]
+        nz_cols = np.where(nz_mask.any(axis=0))[0]
+        if nz_rows.size > 0 and nz_cols.size > 0:
+            emb = emb[nz_rows[0]:nz_rows[-1]+1, nz_cols[0]:nz_cols[-1]+1]
         if emboss_smooth > 0:
             ks = int(np.ceil(emboss_smooth * 3)) * 2 + 1
             emb = cv2.GaussianBlur(emb, (ks, ks), emboss_smooth)
-        # Mask to alpha and scale to fit inside ring if configured
+
+        # Determine target area (inside ring or full token)
+        if alpha is not None and ring_width_mm > 0 and output_width_mm > 0:
+            ring_width_px = ring_width_mm / output_width_mm * w
+            inner_mask = dist_inside >= ring_width_px
+            tgt_rows = np.where(inner_mask.any(axis=1))[0]
+            tgt_cols = np.where(inner_mask.any(axis=0))[0]
+        elif alpha is not None:
+            inner_mask = None
+            tgt_rows = np.where((alpha > 0).any(axis=1))[0]
+            tgt_cols = np.where((alpha > 0).any(axis=0))[0]
+        else:
+            inner_mask = None
+            tgt_rows = np.arange(h)
+            tgt_cols = np.arange(w)
+
+        if tgt_rows.size > 0 and tgt_cols.size > 0:
+            ty0, ty1 = tgt_rows[0], tgt_rows[-1] + 1
+            tx0, tx1 = tgt_cols[0], tgt_cols[-1] + 1
+            th, tw = ty1 - ty0, tx1 - tx0
+            tcy, tcx = ty0 + th // 2, tx0 + tw // 2  # target center
+
+            # Scale emboss: 100% = fit target area, user can adjust
+            scale_f = emboss_scale / 100.0
+            # Fit to target preserving aspect ratio, then apply user scale
+            emb_h, emb_w = emb.shape
+            fit_scale = min(tw / max(emb_w, 1), th / max(emb_h, 1))
+            final_scale = fit_scale * scale_f
+            new_w = max(int(emb_w * final_scale), 1)
+            new_h = max(int(emb_h * final_scale), 1)
+            emb_scaled = cv2.resize(emb, (new_w, new_h), interpolation=cv2.INTER_AREA)
+
+            # Place at center + user offset (offset is % of target area)
+            off_x = int(emboss_offset_x / 100.0 * tw)
+            off_y = int(emboss_offset_y / 100.0 * th)
+            cx = tcx + off_x
+            cy = tcy + off_y
+            py0 = cy - new_h // 2
+            px0 = cx - new_w // 2
+
+            # Clip to relief bounds
+            sy0 = max(0, -py0)
+            sx0 = max(0, -px0)
+            dy0 = max(0, py0)
+            dx0 = max(0, px0)
+            copy_h = min(new_h - sy0, h - dy0)
+            copy_w = min(new_w - sx0, w - dx0)
+
+            emb_placed = np.zeros((h, w), dtype=np.float32)
+            if copy_h > 0 and copy_w > 0:
+                emb_placed[dy0:dy0+copy_h, dx0:dx0+copy_w] = \
+                    emb_scaled[sy0:sy0+copy_h, sx0:sx0+copy_w]
+            emb = emb_placed
+        else:
+            emb = cv2.resize(emb, (w, h), interpolation=cv2.INTER_AREA)
+
+        # Mask to ring interior and alpha
+        if inner_mask is not None:
+            emb[~inner_mask] = 0
         if alpha is not None:
-            if ring_width_mm > 0 and output_width_mm > 0:
-                ring_width_px = ring_width_mm / output_width_mm * w
-                # Find bounding box of interior (inside the ring)
-                inner_mask = dist_inside >= ring_width_px
-                inner_rows = np.where(inner_mask.any(axis=1))[0]
-                inner_cols = np.where(inner_mask.any(axis=0))[0]
-                if inner_rows.size > 0 and inner_cols.size > 0:
-                    iy0, iy1 = inner_rows[0], inner_rows[-1] + 1
-                    ix0, ix1 = inner_cols[0], inner_cols[-1] + 1
-                    ih, iw = iy1 - iy0, ix1 - ix0
-                    # Resize emboss to fit the interior bounding box
-                    emb_fit = cv2.resize(emb, (iw, ih), interpolation=cv2.INTER_AREA)
-                    # Place into full-size array
-                    emb = np.zeros((h, w), dtype=np.float32)
-                    emb[iy0:iy1, ix0:ix1] = emb_fit
-                # Zero outside interior
-                emb[~inner_mask] = 0
             emb[alpha == 0] = 0
         # Convert emboss_depth from mm to mesh units
         # relief is in mesh units; after output_width_mm scaling, 1 mesh unit = output_width_mm/w mm
@@ -944,7 +989,8 @@ def depth_to_stl(depth_array, height_div_width=0.5, max_dimension=512, alpha=Non
             emb = emb * chamfer_factor
         relief = relief + emb * emb_mesh
         if relief_bot is not None:
-            relief_bot = relief_bot - emb * emb_mesh
+            # Flip emboss horizontally for bottom so it reads correctly from both sides
+            relief_bot = relief_bot - np.fliplr(emb) * emb_mesh
 
     # --- Sub-pixel boundary smoothing ---
     # Shift boundary vertex positions from integer pixel coords to lie on
@@ -1801,6 +1847,9 @@ def generate_stl():
     emboss_depth_mm = float(request.form.get("emboss_depth", 0))
     emboss_invert = request.form.get("emboss_invert", "0") == "1"
     emboss_smooth = float(request.form.get("emboss_smooth", 0))
+    emboss_scale = float(request.form.get("emboss_scale", 100))
+    emboss_offset_x = float(request.form.get("emboss_offset_x", 0))
+    emboss_offset_y = float(request.form.get("emboss_offset_y", 0))
     # Ring params
     ring_width_mm = float(request.form.get("ring_width", 0))
     ring_height_mm = float(request.form.get("ring_height", 0))
@@ -1861,7 +1910,8 @@ def generate_stl():
                          output_width_mm=output_width_mm,
                          emboss_map=emboss, emboss_depth=emboss_depth_mm,
                          emboss_invert=emboss_invert, emboss_smooth=emboss_smooth,
-                         ring_width_mm=ring_width_mm)
+                         emboss_scale=emboss_scale, emboss_offset_x=emboss_offset_x,
+                         emboss_offset_y=emboss_offset_y, ring_width_mm=ring_width_mm)
 
     # Scale Z to match requested token thickness in mm
     if token_thickness_mm > 0 and faces.shape[0] > 0:
@@ -2264,6 +2314,11 @@ input[type=file] { display: none; }
             <input type="number" id="embossDepth" value="0.3" min="0" max="5" step="0.05" style="background:#0f172a; border:1px solid #334155; border-radius:8px; color:#e2e8f0; padding:8px 12px; font-size:14px; width:70px;">
           </div>
           <div class="control-group">
+            <label>Scale (%)</label>
+            <input type="range" id="embossScale" min="10" max="200" value="100" step="1" style="width:120px;" oninput="updateEmbossPos()">
+            <span id="embossScaleVal" style="font-size:12px; color:#94a3b8;">100%</span>
+          </div>
+          <div class="control-group">
             <label>Invert</label>
             <select id="embossInvert" style="background:#0f172a; border:1px solid #334155; border-radius:8px; color:#e2e8f0; padding:8px 12px; font-size:14px;">
               <option value="0" selected>No (light=raised)</option>
@@ -2279,6 +2334,18 @@ input[type=file] { display: none; }
               <option value="4">Heavy</option>
             </select>
           </div>
+        </div>
+        <!-- Emboss positioning canvas -->
+        <div id="embossPosPanel" style="display:none; margin-top:12px; text-align:center;">
+          <p style="font-size:12px; color:#94a3b8; margin-bottom:4px;">Drag to position emboss on token</p>
+          <div id="embossPosContainer" style="position:relative; display:inline-block; border:1px solid #334155; border-radius:8px; overflow:hidden; cursor:grab; background:#0f172a;">
+            <canvas id="embossPosCanvas" width="300" height="300"></canvas>
+          </div>
+          <div style="margin-top:4px;">
+            <button class="btn-outline" onclick="resetEmbossPos()" style="font-size:12px; padding:4px 12px;">Reset Position</button>
+          </div>
+          <input type="hidden" id="embossOffsetX" value="0">
+          <input type="hidden" id="embossOffsetY" value="0">
         </div>
       </div>
 
@@ -2623,6 +2690,9 @@ function buildSTLFormData() {
   fd.append('emboss_depth', document.getElementById('embossDepth').value);
   fd.append('emboss_invert', document.getElementById('embossInvert').value);
   fd.append('emboss_smooth', document.getElementById('embossSmooth').value);
+  fd.append('emboss_scale', document.getElementById('embossScale').value);
+  fd.append('emboss_offset_x', document.getElementById('embossOffsetX').value);
+  fd.append('emboss_offset_y', document.getElementById('embossOffsetY').value);
   fd.append('grid_cols', '1');
   fd.append('grid_rows', '1');
   fd.append('mirror_bottom', document.getElementById('stlMirror').value);
@@ -2666,9 +2736,15 @@ function buildSTLFormData() {
   return fd;
 }
 
+let embossImg = null;
+let embossDragX = 0, embossDragY = 0, embossDragging = false, embossDragStartX = 0, embossDragStartY = 0;
+
 async function uploadEmboss() {
   const file = document.getElementById('embossFile').files[0];
   if (!file) return;
+  const statusEl = document.getElementById('status');
+  statusEl.className = 'status processing';
+  statusEl.innerHTML = '<span class="spinner"></span> Processing emboss image...';
   const fd = new FormData();
   fd.append('image', file);
   fd.append('session_id', sessionId);
@@ -2676,12 +2752,19 @@ async function uploadEmboss() {
   try {
     const resp = await fetch('/api/upload_emboss', {method:'POST', body:fd});
     const data = await resp.json();
-    if (data.error) { alert(data.error); return; }
+    if (data.error) { alert(data.error); statusEl.className='status'; statusEl.textContent=''; return; }
     document.getElementById('embossPreview').src = data.preview;
     document.getElementById('embossPreview').style.display = 'inline-block';
     document.getElementById('clearEmbossBtn').style.display = 'inline-block';
     document.getElementById('embossControls').style.display = 'flex';
-  } catch(e) { alert('Upload failed: ' + e); }
+    document.getElementById('embossPosPanel').style.display = 'block';
+    // Load emboss image for canvas
+    embossImg = new Image();
+    embossImg.onload = () => { embossDragX = 0; embossDragY = 0; drawEmbossCanvas(); };
+    embossImg.src = data.preview;
+    statusEl.className = 'status';
+    statusEl.textContent = 'Emboss image loaded — drag to position, use scale slider to resize.';
+  } catch(e) { alert('Upload failed: ' + e); statusEl.className='status'; statusEl.textContent=''; }
 }
 
 async function clearEmboss() {
@@ -2691,8 +2774,89 @@ async function clearEmboss() {
   document.getElementById('embossPreview').style.display = 'none';
   document.getElementById('clearEmbossBtn').style.display = 'none';
   document.getElementById('embossControls').style.display = 'none';
+  document.getElementById('embossPosPanel').style.display = 'none';
   document.getElementById('embossFile').value = '';
+  embossImg = null;
+  embossDragX = 0; embossDragY = 0;
+  document.getElementById('embossOffsetX').value = '0';
+  document.getElementById('embossOffsetY').value = '0';
 }
+
+function drawEmbossCanvas() {
+  const canvas = document.getElementById('embossPosCanvas');
+  const ctx = canvas.getContext('2d');
+  const sz = 300;
+  canvas.width = sz; canvas.height = sz;
+  ctx.clearRect(0, 0, sz, sz);
+  // Draw token mask as background
+  const depthImg = document.getElementById('depthImg');
+  if (depthImg.src) {
+    ctx.globalAlpha = 0.3;
+    ctx.drawImage(depthImg, 0, 0, sz, sz);
+    ctx.globalAlpha = 1.0;
+  }
+  // Draw emboss image
+  if (embossImg) {
+    const scale = parseFloat(document.getElementById('embossScale').value) / 100;
+    const ew = embossImg.width * scale * (sz / Math.max(embossImg.width, embossImg.height));
+    const eh = embossImg.height * scale * (sz / Math.max(embossImg.width, embossImg.height));
+    const ex = (sz - ew) / 2 + embossDragX;
+    const ey = (sz - eh) / 2 + embossDragY;
+    ctx.globalAlpha = 0.7;
+    ctx.drawImage(embossImg, ex, ey, ew, eh);
+    ctx.globalAlpha = 1.0;
+    ctx.strokeStyle = '#818cf8';
+    ctx.lineWidth = 1;
+    ctx.strokeRect(ex, ey, ew, eh);
+  }
+  // Update hidden offset fields (as % of canvas = % of token)
+  document.getElementById('embossOffsetX').value = (embossDragX / sz * 100).toFixed(1);
+  document.getElementById('embossOffsetY').value = (embossDragY / sz * 100).toFixed(1);
+}
+
+function updateEmbossPos() {
+  document.getElementById('embossScaleVal').textContent = document.getElementById('embossScale').value + '%';
+  drawEmbossCanvas();
+}
+
+function resetEmbossPos() {
+  embossDragX = 0; embossDragY = 0;
+  document.getElementById('embossScale').value = 100;
+  document.getElementById('embossScaleVal').textContent = '100%';
+  drawEmbossCanvas();
+}
+
+// Drag handling for emboss positioning
+(function() {
+  let canvas;
+  function getCanvas() { return document.getElementById('embossPosCanvas'); }
+  function onDown(e) {
+    embossDragging = true;
+    const r = getCanvas().getBoundingClientRect();
+    const t = e.touches ? e.touches[0] : e;
+    embossDragStartX = t.clientX - embossDragX;
+    embossDragStartY = t.clientY - embossDragY;
+    e.preventDefault();
+  }
+  function onMove(e) {
+    if (!embossDragging) return;
+    const t = e.touches ? e.touches[0] : e;
+    embossDragX = t.clientX - embossDragStartX;
+    embossDragY = t.clientY - embossDragStartY;
+    drawEmbossCanvas();
+    e.preventDefault();
+  }
+  function onUp() { embossDragging = false; }
+  document.addEventListener('DOMContentLoaded', () => {
+    canvas = getCanvas();
+    canvas.addEventListener('mousedown', onDown);
+    canvas.addEventListener('touchstart', onDown, {passive:false});
+    window.addEventListener('mousemove', onMove);
+    window.addEventListener('touchmove', onMove, {passive:false});
+    window.addEventListener('mouseup', onUp);
+    window.addEventListener('touchend', onUp);
+  });
+})();
 
 async function downloadSTL() {
   const btn = document.getElementById('stlBtn');
