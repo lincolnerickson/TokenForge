@@ -1,0 +1,6 @@
+venv/
+__pycache__/
+uploads/
+Depth-Anything-V2/
+depth_map_to_stl/
+*.pyc
