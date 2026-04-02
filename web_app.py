@@ -95,6 +95,45 @@ def decode_uploaded_image(file_storage, target_size=None):
     return cv2.imdecode(arr, cv2.IMREAD_UNCHANGED)
 
 
+def detect_foreground_mask(bgr):
+    """Detect foreground via chroma key or border brightness. Returns alpha mask (uint8)."""
+    h_img, w_img = bgr.shape[:2]
+    hsv = cv2.cvtColor(bgr, cv2.COLOR_BGR2HSV)
+    border_pixels_hsv = np.concatenate([hsv[0, :], hsv[-1, :], hsv[:, 0], hsv[:, -1]])
+    sat_mask_border = border_pixels_hsv[:, 1] > 80
+    chroma_detected = False
+
+    if sat_mask_border.sum() > 0.6 * len(border_pixels_hsv):
+        median_hue = np.median(border_pixels_hsv[sat_mask_border, 0])
+        hue_diff = np.minimum(
+            np.abs(hsv[:, :, 0].astype(np.int16) - int(median_hue)),
+            180 - np.abs(hsv[:, :, 0].astype(np.int16) - int(median_hue))
+        )
+        chroma_core = (hue_diff < 15) & (hsv[:, :, 1] > 50)
+        chroma_fringe = (hue_diff < 25) & (hsv[:, :, 1] > 25)
+        fringe_kern = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (11, 11))
+        near_core = cv2.dilate(chroma_core.astype(np.uint8), fringe_kern) > 0
+        bg_mask = chroma_core | (chroma_fringe & near_core)
+        fg_mask = (~bg_mask).astype(np.uint8) * 255
+        chroma_detected = True
+    else:
+        gray_tmp = cv2.cvtColor(bgr, cv2.COLOR_BGR2GRAY)
+        border = np.concatenate([gray_tmp[0, :], gray_tmp[-1, :],
+                                 gray_tmp[:, 0], gray_tmp[:, -1]])
+        bg_val = float(np.median(border))
+        diff = np.abs(gray_tmp.astype(np.float32) - bg_val)
+        fg_mask = (diff > 30).astype(np.uint8) * 255
+
+    kern = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (7, 7))
+    fg_mask = cv2.morphologyEx(fg_mask, cv2.MORPH_CLOSE, kern)
+    fg_mask = cv2.morphologyEx(fg_mask, cv2.MORPH_OPEN, kern)
+    erode_size = 7 if chroma_detected else 5
+    kernel = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (erode_size, erode_size))
+    fg_mask = cv2.erode(fg_mask, kernel, iterations=1)
+    fg_mask = cv2.GaussianBlur(fg_mask, (5, 5), 1.5)
+    return np.where(fg_mask >= 128, 255, 0).astype(np.uint8)
+
+
 @app.route("/")
 def index():
     return HTML_PAGE
@@ -1263,19 +1302,55 @@ def upload_emboss():
     raw = cv2.imdecode(file_bytes, cv2.IMREAD_UNCHANGED)
     if raw is None:
         return jsonify(error="Could not decode image"), 400
-    if raw.ndim == 3 and raw.shape[2] == 4:
-        gray = cv2.cvtColor(raw[:, :, :3], cv2.COLOR_BGR2GRAY)
-    elif raw.ndim == 3:
-        gray = cv2.cvtColor(raw, cv2.COLOR_BGR2GRAY)
-    else:
-        gray = raw
+
+    mode = request.form.get("emboss_mode", "brightness")
     session_id = request.form.get("session_id", "default")
     touch_session(session_id)
+
+    # Determine alpha mask: use existing alpha channel or auto-remove BG
+    has_alpha = (raw.ndim == 3 and raw.shape[2] == 4
+                 and not (raw[:, :, 3] >= 250).all())
+    if has_alpha:
+        emboss_alpha = raw[:, :, 3]
+        bgr = cv2.cvtColor(raw, cv2.COLOR_BGRA2BGR)
+    else:
+        if raw.ndim == 2:
+            bgr = cv2.cvtColor(raw, cv2.COLOR_GRAY2BGR)
+        elif raw.ndim == 3 and raw.shape[2] == 4:
+            bgr = cv2.cvtColor(raw, cv2.COLOR_BGRA2BGR)
+        else:
+            bgr = raw
+        # Auto-remove background
+        emboss_alpha = detect_foreground_mask(bgr)
+
+    if mode == "depth":
+        model = get_model('vits')
+        if model is None:
+            return jsonify(error="Depth model not available"), 500
+        depth_result = model.infer_image(bgr, 518)
+        d_min, d_max = depth_result.min(), depth_result.max()
+        if d_max > d_min:
+            heightmap = ((depth_result - d_min) / (d_max - d_min) * 255).astype(np.float32)
+        else:
+            heightmap = np.zeros_like(depth_result, dtype=np.float32)
+    else:
+        heightmap = cv2.cvtColor(bgr, cv2.COLOR_BGR2GRAY).astype(np.float32)
+
+    # Resize alpha to match heightmap if depth model changed dimensions
+    if emboss_alpha.shape != heightmap.shape:
+        emboss_alpha = cv2.resize(emboss_alpha, (heightmap.shape[1], heightmap.shape[0]),
+                                  interpolation=cv2.INTER_AREA)
+        emboss_alpha = np.where(emboss_alpha >= 128, 255, 0).astype(np.uint8)
+
+    # Zero out background in heightmap
+    heightmap[emboss_alpha == 0] = 0
+
     with depth_store_lock:
-        last_emboss[session_id] = gray.astype(np.float32)
+        last_emboss[session_id] = heightmap
     # Return preview
-    preview_uri = numpy_to_data_uri(gray)
-    return jsonify(uploaded=True, shape=list(gray.shape), preview=preview_uri)
+    preview_uri = numpy_to_data_uri(heightmap.clip(0, 255).astype(np.uint8))
+    return jsonify(uploaded=True, shape=list(heightmap.shape), preview=preview_uri,
+                   mode=mode)
 
 
 @app.route("/api/clear_emboss", methods=["POST"])
@@ -1820,147 +1895,6 @@ def generate_stl():
                      as_attachment=True, download_name="depth_model.stl")
 
 
-@app.route("/api/stl_split", methods=["POST"])
-def generate_stl_split():
-    """Generate one STL per grid cell, returned as a zip file."""
-    import time as _time
-    _t_start = _time.time()
-    session_id = request.form.get("session_id", "default")
-    touch_session(session_id)
-    height_div_width = float(request.form.get("height_div_width", 0.5))
-    max_dim = int(request.form.get("max_dimension", 512))
-    base_height = float(request.form.get("base_height", 2.0))
-    smooth_sigma = float(request.form.get("smooth_sigma", 0.0))
-    invert = request.form.get("invert", "0") == "1"
-    dome_type = request.form.get("dome_type", "off")
-    dome_height_mm = float(request.form.get("dome_height", 0))
-    grid_cols = int(request.form.get("grid_cols", 1))
-    grid_rows = int(request.form.get("grid_rows", 1))
-    mirror_bottom = request.form.get("mirror_bottom", "0") == "1"
-    edge_taper = int(request.form.get("edge_taper", 3))
-    depth_contrast = float(request.form.get("depth_contrast", 0.0))
-    detail_blend = float(request.form.get("detail_blend", 0.0))
-    normalize_tokens = request.form.get("normalize_tokens", "0") == "1"
-    peak_clip = float(request.form.get("peak_clip", 100))
-    mirror_flip = request.form.get("mirror_flip", "0") == "1"
-    output_width_mm = float(request.form.get("output_width_mm", 0))
-    token_thickness_mm = float(request.form.get("token_thickness_mm", 0))
-    emboss_depth_mm = float(request.form.get("emboss_depth", 0))
-    emboss_invert = request.form.get("emboss_invert", "0") == "1"
-    emboss_smooth = float(request.form.get("emboss_smooth", 0))
-    ring_width_mm = float(request.form.get("ring_width", 0))
-    ring_height_mm = float(request.form.get("ring_height", 0))
-
-    with depth_store_lock:
-        depth_full = last_depth.get(session_id)
-        alpha_full = last_alpha.get(session_id)
-        luminance = last_luminance.get(session_id)
-        emboss = last_emboss.get(session_id)
-    if depth_full is None:
-        return jsonify(error="No depth map available."), 400
-
-    depth_full = depth_full.copy()
-
-    # Apply detail blend on full image first
-    if detail_blend > 0 and luminance is not None:
-        if luminance.shape != depth_full.shape:
-            lum = cv2.resize(luminance, (depth_full.shape[1], depth_full.shape[0]),
-                             interpolation=cv2.INTER_AREA)
-        else:
-            lum = luminance.copy()
-        if alpha_full is not None:
-            lum[alpha_full == 0] = 0
-            opaque = alpha_full > 0
-            d_min = depth_full[opaque].min() if opaque.any() else 0
-            d_max = depth_full[opaque].max() if opaque.any() else 1
-            l_min = lum[opaque].min() if opaque.any() else 0
-            l_max = lum[opaque].max() if opaque.any() else 1
-        else:
-            d_min, d_max = depth_full.min(), depth_full.max()
-            l_min, l_max = lum.min(), lum.max()
-        depth_norm = (depth_full - d_min) / (d_max - d_min + 1e-8)
-        lum_norm = (lum - l_min) / (l_max - l_min + 1e-8)
-        if alpha_full is not None:
-            depth_norm[~opaque] = 0
-            lum_norm[~opaque] = 0
-        blended = depth_norm * (1 - detail_blend) + lum_norm * detail_blend
-        depth_full = blended * (d_max - d_min) + d_min
-
-    # Split into grid cells and generate each independently
-    h, w = depth_full.shape
-    zip_buf = io.BytesIO()
-    with zipfile.ZipFile(zip_buf, 'w', zipfile.ZIP_DEFLATED) as zf:
-        for gr in range(grid_rows):
-            for gc in range(grid_cols):
-                y0 = int(round(gr * h / grid_rows))
-                y1 = int(round((gr + 1) * h / grid_rows))
-                x0 = int(round(gc * w / grid_cols))
-                x1 = int(round((gc + 1) * w / grid_cols))
-
-                cell_depth = depth_full[y0:y1, x0:x1].copy()
-                cell_alpha = alpha_full[y0:y1, x0:x1].copy() if alpha_full is not None else None
-
-                # Per-token mm width: divide total width by columns
-                cell_width_mm = output_width_mm / grid_cols if output_width_mm > 0 else 0
-
-                common_args = dict(
-                    height_div_width=height_div_width,
-                    max_dimension=max_dim, alpha=cell_alpha,
-                    base_height=base_height, smooth_sigma=smooth_sigma,
-                    invert=invert, grid_cols=1, grid_rows=1,
-                    edge_taper=edge_taper, depth_contrast=depth_contrast,
-                    normalize_tokens=False, peak_clip=peak_clip,
-                    mirror_flip=False,
-                    output_width_mm=cell_width_mm,
-                    emboss_map=emboss, emboss_depth=emboss_depth_mm,
-                    emboss_invert=emboss_invert, emboss_smooth=emboss_smooth,
-                         ring_width_mm=ring_width_mm)
-
-                def _scale_z(f, is_mirrored=False):
-                    if token_thickness_mm > 0 and f.shape[0] > 0:
-                        z_min, z_max = f[:,:,2].min(), f[:,:,2].max()
-                        z_range = z_max - z_min
-                        if z_range > 0:
-                            f[:,:,2] = z_min + (f[:,:,2] - z_min) * (token_thickness_mm / z_range)
-                    if dome_type in ('cosine', 'gaussian') and dome_height_mm > 0:
-                        f = apply_dome_to_faces(f, dome_type, dome_height_mm,
-                                                mirror_bottom=is_mirrored)
-                    if ring_width_mm > 0 and ring_height_mm > 0:
-                        f = apply_ring_to_faces(f, ring_width_mm, ring_height_mm,
-                                                mirror_bottom=is_mirrored)
-                    return f
-
-                if mirror_flip:
-                    faces_top = depth_to_stl(cell_depth, mirror_bottom=False, **common_args)
-                    faces_top = _scale_z(faces_top, is_mirrored=False)
-                    stl_buf = io.BytesIO()
-                    write_binary_stl(stl_buf, faces_top)
-                    zf.writestr(f"token_r{gr+1}_c{gc+1}_top.stl", stl_buf.getvalue())
-
-                    cell_depth_flipped = np.fliplr(cell_depth)
-                    cell_alpha_flipped = np.fliplr(cell_alpha) if cell_alpha is not None else None
-                    common_args_bot = dict(common_args)
-                    common_args_bot['alpha'] = cell_alpha_flipped
-                    faces_bot = depth_to_stl(cell_depth_flipped, mirror_bottom=False, **common_args_bot)
-                    faces_bot = _scale_z(faces_bot, is_mirrored=False)
-                    stl_buf = io.BytesIO()
-                    write_binary_stl(stl_buf, faces_bot)
-                    zf.writestr(f"token_r{gr+1}_c{gc+1}_bottom.stl", stl_buf.getvalue())
-                else:
-                    faces = depth_to_stl(cell_depth, mirror_bottom=mirror_bottom, **common_args)
-                    faces = _scale_z(faces, is_mirrored=mirror_bottom)
-                    stl_buf = io.BytesIO()
-                    write_binary_stl(stl_buf, faces)
-                    zf.writestr(f"token_r{gr+1}_c{gc+1}.stl", stl_buf.getvalue())
-
-    zip_buf.seek(0)
-    _t_done = _time.time()
-    print(f"[STL Split] {grid_rows}x{grid_cols} grid, max_dim={max_dim} | "
-          f"total={_t_done-_t_start:.3f}s size={zip_buf.tell()/1024:.0f}KB")
-    return send_file(zip_buf, mimetype="application/zip",
-                     as_attachment=True, download_name="tokens.zip")
-
-
 HTML_PAGE = r"""<!DOCTYPE html>
 <html lang="en">
 <head>
@@ -2253,21 +2187,6 @@ input[type=file] { display: none; }
           <input type="number" id="stlRingHeight" value="0" min="0" max="5" step="0.05" style="background:#0f172a; border:1px solid #334155; border-radius:8px; color:#e2e8f0; padding:8px 12px; font-size:14px; width:70px;">
         </div>
         <div class="control-group">
-          <label>Grid Columns</label>
-          <input type="number" id="stlGridCols" value="1" min="1" max="10" step="1" style="background:#0f172a; border:1px solid #334155; border-radius:8px; color:#e2e8f0; padding:8px 12px; font-size:14px; width:60px;">
-        </div>
-        <div class="control-group">
-          <label>Grid Rows</label>
-          <input type="number" id="stlGridRows" value="1" min="1" max="10" step="1" style="background:#0f172a; border:1px solid #334155; border-radius:8px; color:#e2e8f0; padding:8px 12px; width:60px;">
-        </div>
-        <div class="control-group depth-only">
-          <label>Match Tokens</label>
-          <select id="stlNormTokens" style="background:#0f172a; border:1px solid #334155; border-radius:8px; color:#e2e8f0; padding:8px 12px; font-size:14px;">
-            <option value="0" selected>Off</option>
-            <option value="1">On (equalize depth per token)</option>
-          </select>
-        </div>
-        <div class="control-group">
           <label>Mirror Bottom</label>
           <select id="stlMirror" style="background:#0f172a; border:1px solid #334155; border-radius:8px; color:#e2e8f0; padding:8px 12px; font-size:14px;">
             <option value="0" selected>No (flat base)</option>
@@ -2321,13 +2240,19 @@ input[type=file] { display: none; }
           <input type="number" id="stlWidthMm" value="50" min="1" max="1000" step="1" style="background:#0f172a; border:1px solid #334155; border-radius:8px; color:#e2e8f0; padding:8px 12px; font-size:14px; width:100px;">
         </div>
         <button class="btn" id="stlBtn" onclick="downloadSTL()">Download STL</button>
-        <button class="btn" id="stlSplitBtn" onclick="downloadSTLSplit()" style="background:#4ade80; color:#0f172a;">Download Split (1 per token)</button>
       </div>
 
       <!-- Emboss Image Section -->
       <div style="margin-top:16px; border-top:1px solid #334155; padding-top:16px;">
         <h4 style="font-size:14px; color:#94a3b8; margin-bottom:10px;">Surface Emboss (optional)</h4>
         <div style="display:flex; gap:12px; align-items:center; flex-wrap:wrap;">
+          <div class="control-group">
+            <label>Mode</label>
+            <select id="embossMode" style="background:#0f172a; border:1px solid #334155; border-radius:8px; color:#e2e8f0; padding:8px 12px; font-size:14px;">
+              <option value="depth" selected>Depth AI (3D relief)</option>
+              <option value="brightness">Brightness (flat)</option>
+            </select>
+          </div>
           <input type="file" id="embossFile" accept="image/*" style="display:none;" onchange="uploadEmboss()">
           <button class="btn" onclick="document.getElementById('embossFile').click()" style="background:#818cf8;">Upload Emboss Image</button>
           <button class="btn-outline" id="clearEmbossBtn" onclick="clearEmboss()" style="display:none;">Clear</button>
@@ -2698,8 +2623,8 @@ function buildSTLFormData() {
   fd.append('emboss_depth', document.getElementById('embossDepth').value);
   fd.append('emboss_invert', document.getElementById('embossInvert').value);
   fd.append('emboss_smooth', document.getElementById('embossSmooth').value);
-  fd.append('grid_cols', document.getElementById('stlGridCols').value);
-  fd.append('grid_rows', document.getElementById('stlGridRows').value);
+  fd.append('grid_cols', '1');
+  fd.append('grid_rows', '1');
   fd.append('mirror_bottom', document.getElementById('stlMirror').value);
   const units = document.getElementById('stlUnits').value;
   fd.append('output_width_mm', units === 'mm' ? document.getElementById('stlWidthMm').value : '0');
@@ -2732,7 +2657,7 @@ function buildSTLFormData() {
     fd.append('height_div_width', document.getElementById('stlRatio').value);
     fd.append('base_height', document.getElementById('stlBase').value);
     fd.append('invert', document.getElementById('stlInvert').value);
-    fd.append('normalize_tokens', document.getElementById('stlNormTokens').value);
+    fd.append('normalize_tokens', '0');
     fd.append('mirror_flip', document.getElementById('stlMirrorFlip').value);
     fd.append('depth_contrast', document.getElementById('stlContrast').value);
     fd.append('detail_blend', document.getElementById('stlDetailBlend').value);
@@ -2747,6 +2672,7 @@ async function uploadEmboss() {
   const fd = new FormData();
   fd.append('image', file);
   fd.append('session_id', sessionId);
+  fd.append('emboss_mode', document.getElementById('embossMode').value);
   try {
     const resp = await fetch('/api/upload_emboss', {method:'POST', body:fd});
     const data = await resp.json();
@@ -2793,38 +2719,6 @@ async function downloadSTL() {
     URL.revokeObjectURL(url);
     statusEl.className = 'status';
     statusEl.textContent = 'STL downloaded!';
-  } catch (e) {
-    statusEl.className = 'status';
-    statusEl.textContent = 'Error: ' + e.message;
-  }
-  btn.disabled = false;
-}
-
-async function downloadSTLSplit() {
-  const btn = document.getElementById('stlSplitBtn');
-  const statusEl = document.getElementById('status');
-  btn.disabled = true;
-  statusEl.className = 'status processing';
-  statusEl.innerHTML = '<span class="spinner"></span> Generating split STL files...';
-
-  const fd = buildSTLFormData();
-
-  try {
-    const r = await fetch('/api/stl_split', { method: 'POST', body: fd });
-    if (!r.ok) {
-      const err = await r.json();
-      throw new Error(err.error || 'Split STL generation failed');
-    }
-    const blob = await r.blob();
-    const url = URL.createObjectURL(blob);
-    const a = document.createElement('a');
-    a.href = url;
-    const baseName = selectedFile ? selectedFile.name.replace(/\.[^.]+$/, '') : 'tokens';
-    a.download = baseName + '_tokens.zip';
-    a.click();
-    URL.revokeObjectURL(url);
-    statusEl.className = 'status';
-    statusEl.textContent = 'Split STLs downloaded!';
   } catch (e) {
     statusEl.className = 'status';
     statusEl.textContent = 'Error: ' + e.message;
@@ -2914,7 +2808,7 @@ async function separateLayers() {
 
 // --- Presets (localStorage) ---
 const STL_FIELDS = ['stlRatio','stlBase','stlSmooth','stlMaxDim','stlInvert',
-                    'stlDomeType','stlDomeHeight','stlRingWidth','stlRingHeight','embossDepth','embossInvert','embossSmooth','stlGridCols','stlGridRows','stlNormTokens','stlMirror','stlMirrorFlip','stlEdgeTaper','stlContrast','stlDetailBlend','stlPeakClip','stlTokenThickness','stlUnits','stlWidthMm'];
+                    'stlDomeType','stlDomeHeight','stlRingWidth','stlRingHeight','embossDepth','embossInvert','embossSmooth','stlMirror','stlMirrorFlip','stlEdgeTaper','stlContrast','stlDetailBlend','stlPeakClip','stlTokenThickness','stlUnits','stlWidthMm'];
 const PRESET_KEY = 'depthmap_stl_presets';
 
 function getPresets() {
