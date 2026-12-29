@@ -136,7 +136,7 @@ def detect_foreground_mask(bgr):
 
 @app.route("/")
 def index():
-    return HTML_PAGE
+    return HTML_PAGE.replace("__DEVICE_LABEL__", DEVICE.upper())
 
 
 @app.route("/api/remove_bg", methods=["POST"])
@@ -336,7 +336,44 @@ def predict():
         raw_image = cv2.cvtColor(lab, cv2.COLOR_LAB2BGR)
 
     # Run inference
-    depth = model.infer_image(raw_image, input_size)
+    try:
+        depth = model.infer_image(raw_image, input_size)
+    except torch.cuda.OutOfMemoryError:
+        torch.cuda.empty_cache()
+        return jsonify(error=f"GPU out of memory at input_size={input_size}. Try a smaller Input Size (Medium or Low)."), 507
+    finally:
+        if DEVICE == 'cuda':
+            torch.cuda.empty_cache()
+
+    # Fix circular black spot artifacts from depth model.
+    # These are small isolated regions where the model outputs near-zero depth
+    # surrounded by much higher values (caused by specular highlights, etc).
+    # Detect them as connected components that are dark outliers, then inpaint.
+    if alpha_mask is not None:
+        opaque = alpha_mask > 0
+        if opaque.any():
+            d_median = np.median(depth[opaque])
+        else:
+            d_median = np.median(depth)
+    else:
+        d_median = np.median(depth)
+    if d_median > 0:
+        # Threshold: pixels below 20% of median in regions that should have depth
+        spot_thresh = d_median * 0.2
+        dark_mask = (depth < spot_thresh).astype(np.uint8)
+        if alpha_mask is not None:
+            dark_mask[alpha_mask == 0] = 0
+        # Find connected components — only fix small blobs (< 1% of image area)
+        n_labels, labels, stats, _ = cv2.connectedComponentsWithStats(dark_mask, connectivity=8)
+        max_spot_area = depth.shape[0] * depth.shape[1] * 0.01
+        spot_mask = np.zeros_like(dark_mask)
+        for lbl in range(1, n_labels):
+            area = stats[lbl, cv2.CC_STAT_AREA]
+            if area < max_spot_area:
+                spot_mask[labels == lbl] = 255
+        if spot_mask.any():
+            depth = cv2.inpaint(depth, spot_mask, inpaintRadius=5,
+                                flags=cv2.INPAINT_TELEA)
 
     # Flatten gradients: subtract a heavily blurred version (low-frequency tilt)
     # to keep only the high-frequency detail. The blur radius controls how
@@ -479,6 +516,26 @@ def upload_depth():
     )
 
 
+def filter_degenerate_faces(faces, min_area=1e-8):
+    """Remove degenerate (zero-area) triangles from an (N,3,3) faces array.
+
+    Degenerate triangles cause non-manifold geometry, invalid normals, and
+    'needs repair' warnings in slicers. This filters them out by computing
+    cross-product magnitude (2x triangle area) for each face.
+    """
+    if faces.shape[0] == 0:
+        return faces
+    v0 = faces[:, 1] - faces[:, 0]
+    v1 = faces[:, 2] - faces[:, 0]
+    cross = np.cross(v0, v1)
+    area2 = np.linalg.norm(cross, axis=1)
+    keep = area2 > min_area
+    removed = faces.shape[0] - keep.sum()
+    if removed > 0:
+        print(f"[mesh] Removed {removed:,} degenerate faces ({removed/faces.shape[0]*100:.1f}%)")
+    return faces[keep]
+
+
 def write_binary_stl(buf, faces):
     """Write binary STL directly from an (N,3,3) faces array.
 
@@ -486,7 +543,7 @@ def write_binary_stl(buf, faces):
     the entire triangle buffer in one vectorized operation instead of
     iterating per-face in Python.
     """
-    faces = faces.astype(np.float32)
+    faces = filter_degenerate_faces(faces.astype(np.float32))
     n = faces.shape[0]
     if n == 0:
         buf.write(b'\x00' * 80)
@@ -516,6 +573,178 @@ def write_binary_stl(buf, faces):
     buf.write(b'\x00' * 80)
     buf.write(struct.pack('<I', n))
     buf.write(records.tobytes())
+
+
+def write_3mf(buf, faces):
+    """Write a 3MF file from an (N,3,3) faces array.
+
+    3MF is a zip containing XML mesh data. Much smaller than STL because:
+    - Vertices are deduplicated (shared between triangles)
+    - XML compresses well in the zip container
+    """
+    import time as _time
+    _t0 = _time.time()
+    faces = filter_degenerate_faces(faces.astype(np.float32))
+    n = faces.shape[0]
+
+    content_types = ('<?xml version="1.0" encoding="UTF-8"?>'
+        '<Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types">'
+        '<Default Extension="model" ContentType='
+        '"application/vnd.ms-package.3dmanufacturing-3dmodel+xml"/>'
+        '<Default Extension="rels" ContentType='
+        '"application/vnd.openxmlformats-package.relationships+xml"/>'
+        '</Types>')
+    rels = ('<?xml version="1.0" encoding="UTF-8"?>'
+        '<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">'
+        '<Relationship Target="/3D/3dmodel.model" Id="rel0" '
+        'Type="http://schemas.microsoft.com/3dmanufacturing/2013/01/3dmodel"/>'
+        '</Relationships>')
+
+    if n == 0:
+        with zipfile.ZipFile(buf, 'w', zipfile.ZIP_DEFLATED) as zf:
+            zf.writestr('[Content_Types].xml', content_types)
+            zf.writestr('3D/3dmodel.model',
+                '<?xml version="1.0" encoding="UTF-8"?>'
+                '<model xmlns="http://schemas.microsoft.com/3dmanufacturing/core/2015/02">'
+                '<resources><object id="1" type="model"><mesh>'
+                '<vertices/><triangles/></mesh></object></resources>'
+                '<build><item objectid="1"/></build></model>')
+        return
+
+    # Deduplicate vertices — np.unique with void dtype (C-level sort)
+    all_verts = faces.reshape(-1, 3).astype(np.float32)
+    # Round to 0.01mm — well below resin printer resolution (~14 microns)
+    quantized = np.round(all_verts, 2).astype(np.float32)
+    verts_struct = quantized.view(dtype='V12').ravel()
+    _, first_idx, inverse = np.unique(verts_struct,
+                                       return_index=True, return_inverse=True)
+    unique_verts = quantized[first_idx]
+    tri_indices = inverse.reshape(-1, 3)
+
+    _t1 = _time.time()
+
+    n_verts = len(unique_verts)
+    n_tris = tri_indices.shape[0]
+
+    # Stream XML directly into zip in chunks to avoid building ~1GB string in memory
+    CHUNK = 200000
+    vert_fmt = '<vertex x="%.2f" y="%.2f" z="%.2f"/>'
+    tri_fmt = '<triangle v1="%d" v2="%d" v3="%d"/>'
+
+    with zipfile.ZipFile(buf, 'w', zipfile.ZIP_DEFLATED, compresslevel=1) as zf:
+        zf.writestr('[Content_Types].xml', content_types)
+        zf.writestr('_rels/.rels', rels)
+        with zf.open('3D/3dmodel.model', 'w') as f:
+            f.write(b'<?xml version="1.0" encoding="UTF-8"?>\n'
+                    b'<model unit="millimeter" '
+                    b'xmlns="http://schemas.microsoft.com/3dmanufacturing/core/2015/02">\n'
+                    b'<resources><object id="1" type="model"><mesh>\n'
+                    b'<vertices>\n')
+            for start in range(0, n_verts, CHUNK):
+                cbuf = io.BytesIO()
+                np.savetxt(cbuf, unique_verts[start:start+CHUNK],
+                           fmt=vert_fmt, delimiter='')
+                f.write(cbuf.getvalue())
+            f.write(b'</vertices>\n<triangles>\n')
+            for start in range(0, n_tris, CHUNK):
+                cbuf = io.BytesIO()
+                np.savetxt(cbuf, tri_indices[start:start+CHUNK],
+                           fmt=tri_fmt, delimiter='')
+                f.write(cbuf.getvalue())
+            f.write(b'</triangles>\n'
+                    b'</mesh></object></resources>\n'
+                    b'<build><item objectid="1"/></build>\n'
+                    b'</model>')
+
+    _t2 = _time.time()
+    print(f"[3MF] verts={n_verts:,} tris={n_tris:,} | "
+          f"dedup={_t1-_t0:.3f}s write={_t2-_t1:.3f}s "
+          f"total={_t2-_t0:.3f}s", flush=True)
+
+
+def write_step(buf, faces):
+    """Write a STEP file from an (N,3,3) faces array using CadQuery/OCP.
+
+    Builds a proper BREP solid from the triangle mesh by creating a
+    triangulated shell and sewing it into a solid.
+    """
+    import time as _time
+    _t0 = _time.time()
+    from OCP.gp import gp_Pnt
+    from OCP.BRep import BRep_Builder
+    from OCP.TopoDS import TopoDS_Shell, TopoDS_Solid
+    from OCP.BRepBuilderAPI import BRepBuilderAPI_MakePolygon, BRepBuilderAPI_MakeFace, BRepBuilderAPI_Sewing
+    from OCP.STEPControl import STEPControl_Writer, STEPControl_AsIs
+    from OCP.Interface import Interface_Static
+
+    faces = filter_degenerate_faces(faces.astype(np.float32))
+    n = faces.shape[0]
+    if n == 0:
+        return
+
+    _t1 = _time.time()
+
+    # Sew triangles into a shell
+    sewer = BRepBuilderAPI_Sewing(0.01)  # 0.01mm tolerance
+    for i in range(n):
+        v0 = faces[i, 0]
+        v1 = faces[i, 1]
+        v2 = faces[i, 2]
+        wire = BRepBuilderAPI_MakePolygon(
+            gp_Pnt(float(v0[0]), float(v0[1]), float(v0[2])),
+            gp_Pnt(float(v1[0]), float(v1[1]), float(v1[2])),
+            gp_Pnt(float(v2[0]), float(v2[1]), float(v2[2])),
+            True  # close the polygon
+        ).Wire()
+        face = BRepBuilderAPI_MakeFace(wire, True).Face()
+        sewer.Add(face)
+
+    _t2 = _time.time()
+    print(f"[STEP] Added {n:,} faces in {_t2-_t1:.2f}s, sewing...", flush=True)
+
+    sewer.Perform()
+    sewn_shape = sewer.SewedShape()
+
+    _t3 = _time.time()
+    print(f"[STEP] Sewing done in {_t3-_t2:.2f}s, writing STEP...", flush=True)
+
+    # Try to make a solid from the shell
+    try:
+        from OCP.BRepBuilderAPI import BRepBuilderAPI_MakeSolid
+        builder = BRep_Builder()
+        shell = TopoDS_Shell()
+        builder.MakeShell(shell)
+        from OCP.TopExp import TopExp_Explorer
+        from OCP.TopAbs import TopAbs_FACE
+        explorer = TopExp_Explorer(sewn_shape, TopAbs_FACE)
+        while explorer.More():
+            builder.Add(shell, explorer.Current())
+            explorer.Next()
+        solid_maker = BRepBuilderAPI_MakeSolid(shell)
+        if solid_maker.IsDone():
+            shape = solid_maker.Solid()
+        else:
+            shape = sewn_shape
+    except Exception:
+        shape = sewn_shape
+
+    # Write STEP
+    Interface_Static.SetCVal_s("write.step.unit", "MM")
+    writer = STEPControl_Writer()
+    writer.Transfer(shape, STEPControl_AsIs)
+
+    # Write to temp file then read into buffer (STEP writer needs file path)
+    import tempfile
+    with tempfile.NamedTemporaryFile(suffix='.step', delete=False) as tmp:
+        tmp_path = tmp.name
+    writer.Write(tmp_path)
+    with open(tmp_path, 'rb') as f:
+        buf.write(f.read())
+    os.unlink(tmp_path)
+
+    _t4 = _time.time()
+    print(f"[STEP] faces={n:,} | build={_t2-_t1:.2f}s sew={_t3-_t2:.2f}s "
+          f"write={_t4-_t3:.2f}s total={_t4-_t0:.2f}s", flush=True)
 
 
 def _xy_edge_dist(faces):
@@ -591,15 +820,15 @@ def apply_ring_to_faces(faces, ring_width_mm, ring_height_mm, mirror_bottom=Fals
     # Normalized position within ring: 0 at outer edge, 1 at inner edge
     ring_t = np.clip(edge_dist_mm / ring_width_mm, 0, 1)
 
-    # Rounded profile: rises with quarter-circle at outer edge,
-    # flat top in the middle, drops with quarter-circle at inner edge.
-    chamfer_frac = 0.25  # 25% of ring width is rounded on each side
+    # Rounded profile: rises with smoothstep at outer edge,
+    # flat top in the middle, drops with smoothstep at inner edge.
+    # Smoothstep has zero derivative at endpoints — no spikes.
+    chamfer_frac = 0.35
     outer_t = np.clip(ring_t / chamfer_frac, 0, 1)
     inner_t = np.clip((1.0 - ring_t) / chamfer_frac, 0, 1)
-    # Quarter-circle rounding
-    outer_round = np.sqrt(np.clip(2 * outer_t - outer_t ** 2, 0, 1))
-    inner_round = np.sqrt(np.clip(2 * inner_t - inner_t ** 2, 0, 1))
-    ring_profile = np.minimum(outer_round, inner_round)
+    outer_smooth = outer_t * outer_t * (3.0 - 2.0 * outer_t)
+    inner_smooth = inner_t * inner_t * (3.0 - 2.0 * inner_t)
+    ring_profile = np.minimum(outer_smooth, inner_smooth)
 
     bump = ring_height_mm * ring_profile
 
@@ -612,6 +841,283 @@ def apply_ring_to_faces(faces, ring_width_mm, ring_height_mm, mirror_bottom=Fals
 
     return faces
 
+
+def _make_surface_faces(gx, gy, relief, inside, flip=False,
+                        block_size=16, tol=0.011):
+    """Generate triangulated faces for a surface, merging smooth regions.
+
+    Divides the grid into blocks at multiple scales (block_size down to 4).
+    Blocks where all vertices are inside the circle AND Z variation <= tol
+    are replaced with a center-fan that uses ACTUAL relief Z values at each
+    boundary vertex. This preserves surface gradients while dramatically
+    reducing triangle count. The center vertex uses the block's mean Z.
+
+    Args:
+        gx, gy: Coordinate grids (gs x gs)
+        relief: Z-height grid (gs x gs)
+        inside: Boolean mask (gs x gs)
+        flip: If True, reverse winding order (for bottom surface)
+        block_size: Starting block size for merge passes (default 16)
+        tol: Z tolerance in mm — blocks with Z range <= tol are merged.
+             Default 0.02mm is below typical resin layer height (0.03mm),
+             so merged blocks produce identical prints. (default 0.02)
+
+    Returns:
+        faces: (N, 3, 3) float32 array of triangle vertices
+        kept: (gs-1, gs-1) bool mask of which quads were emitted
+    """
+    gs = relief.shape[0]
+    processed = np.zeros((gs - 1, gs - 1), dtype=bool)
+    face_list = []
+
+    def _try_merge(bi, bj, i1, j1):
+        """Try to merge a block; if not flat, recurse into sub-blocks."""
+        # Skip if already processed or too small
+        bw, bh = i1 - bi, j1 - bj
+        if bw < 2 or bh < 2:
+            return
+        if processed[bi:i1, bj:j1].any():
+            return
+        block_inside = inside[bi:i1 + 1, bj:j1 + 1]
+        if not block_inside.all():
+            # Partially outside — try sub-blocks if large enough
+            if bw >= 8 and bh >= 8:
+                mi, mj = bi + bw // 2, bj + bh // 2
+                _try_merge(bi, bj, mi, mj)
+                _try_merge(bi, mj, mi, j1)
+                _try_merge(mi, bj, i1, mj)
+                _try_merge(mi, mj, i1, j1)
+            return
+        block_z = relief[bi:i1 + 1, bj:j1 + 1]
+        if block_z.max() - block_z.min() > tol:
+            # Not flat enough — try sub-blocks if large enough
+            if bw >= 8 and bh >= 8:
+                mi, mj = bi + bw // 2, bj + bh // 2
+                _try_merge(bi, bj, mi, mj)
+                _try_merge(bi, mj, mi, j1)
+                _try_merge(mi, bj, i1, mj)
+                _try_merge(mi, mj, i1, j1)
+            return
+
+        # Merge this block — fan from grid center vertex using ACTUAL
+        # relief Z values. Using a real grid vertex (not an interpolated
+        # midpoint) ensures clean vertex deduplication in the 3MF writer.
+        ci = bi + (i1 - bi) // 2
+        cj = bj + (j1 - bj) // 2
+        center = np.array([gx[ci, cj], gy[ci, cj], relief[ci, cj]],
+                          dtype=np.float32)
+        boundary = []
+        for j in range(bj, j1 + 1):
+            boundary.append([gx[bi, j], gy[bi, j], relief[bi, j]])
+        for i in range(bi + 1, i1 + 1):
+            boundary.append([gx[i, j1], gy[i, j1], relief[i, j1]])
+        for j in range(j1 - 1, bj - 1, -1):
+            boundary.append([gx[i1, j], gy[i1, j], relief[i1, j]])
+        for i in range(i1 - 1, bi, -1):
+            boundary.append([gx[i, bj], gy[i, bj], relief[i, bj]])
+
+        n_bnd = len(boundary)
+        if n_bnd < 3:
+            return
+        boundary = np.array(boundary, dtype=np.float32)
+        fan = np.zeros((n_bnd, 3, 3), dtype=np.float32)
+        for k in range(n_bnd):
+            k_next = (k + 1) % n_bnd
+            if flip:
+                fan[k] = [center, boundary[k_next], boundary[k]]
+            else:
+                fan[k] = [center, boundary[k], boundary[k_next]]
+        face_list.append(fan)
+        processed[bi:i1, bj:j1] = True
+
+    # Hierarchical merge: try large blocks first, subdivide if not flat
+    for bi in range(0, gs - 1, block_size):
+        for bj in range(0, gs - 1, block_size):
+            i1 = min(bi + block_size, gs - 1)
+            j1 = min(bj + block_size, gs - 1)
+            _try_merge(bi, bj, i1, j1)
+
+    # Pass 2: Emit remaining quads at full resolution (vectorized)
+    i_idx = np.arange(gs - 1)
+    j_idx = np.arange(gs - 1)
+    ii, jj = np.meshgrid(i_idx, j_idx, indexing='ij')
+    quad_inside = (inside[ii, jj] & inside[ii, jj + 1] &
+                   inside[ii + 1, jj] & inside[ii + 1, jj + 1])
+    need_detail = quad_inside & ~processed
+    ii_k = ii[need_detail]
+    jj_k = jj[need_detail]
+    n_detail = ii_k.size
+
+    if n_detail > 0:
+        tl = np.column_stack([gx[ii_k, jj_k], gy[ii_k, jj_k], relief[ii_k, jj_k]])
+        tr = np.column_stack([gx[ii_k, jj_k+1], gy[ii_k, jj_k+1], relief[ii_k, jj_k+1]])
+        bl = np.column_stack([gx[ii_k+1, jj_k], gy[ii_k+1, jj_k], relief[ii_k+1, jj_k]])
+        br = np.column_stack([gx[ii_k+1, jj_k+1], gy[ii_k+1, jj_k+1], relief[ii_k+1, jj_k+1]])
+        detail_faces = np.zeros((n_detail * 2, 3, 3), dtype=np.float32)
+        if flip:
+            detail_faces[0::2, 0] = tl; detail_faces[0::2, 1] = bl; detail_faces[0::2, 2] = tr
+            detail_faces[1::2, 0] = tr; detail_faces[1::2, 1] = bl; detail_faces[1::2, 2] = br
+        else:
+            detail_faces[0::2, 0] = tl; detail_faces[0::2, 1] = tr; detail_faces[0::2, 2] = bl
+            detail_faces[1::2, 0] = tr; detail_faces[1::2, 1] = br; detail_faces[1::2, 2] = bl
+        face_list.append(detail_faces)
+
+    n_merged = processed.sum()
+    n_full = n_detail
+    print(f"[Surface] merged={n_merged:,} quads into fans, "
+          f"full_res={n_full:,} quads, flip={flip}", flush=True)
+
+    if not face_list:
+        return np.zeros((0, 3, 3), dtype=np.float32), processed | quad_inside
+    return np.concatenate(face_list), processed | quad_inside
+
+
+def geometric_circle_stl(diameter_mm, thickness_mm, grid_size=1024,
+                          num_wall_segments=0, mirror_bottom=False,
+                          ring_width_mm=0, ring_height_mm=0,
+                          emboss_relief=None):
+    """Generate a perfect circle token mesh with smooth trig-based walls.
+
+    The disc surfaces use a rectangular pixel grid (like depth_to_stl) clipped
+    to a circle, giving full resolution for emboss detail. Flat regions are
+    automatically merged into larger triangles to reduce face count. The walls
+    use trig-based smooth segments for a perfect cylindrical edge.
+
+    Args:
+        emboss_relief: Optional 2D array (grid_size x grid_size) of Z offsets
+                       in mm to add to the top surface. Already positioned/scaled.
+    """
+    r = diameter_mm / 2.0
+
+    if mirror_bottom:
+        z_top = thickness_mm / 2.0
+        z_bot = -thickness_mm / 2.0
+    else:
+        z_top = thickness_mm
+        z_bot = 0.0
+
+    # --- Build top/bottom surfaces on a pixel grid clipped to circle ---
+    gs = grid_size
+    mm_per_px = diameter_mm / gs
+    # Coordinate grids in mm
+    xs = np.linspace(0, diameter_mm, gs, dtype=np.float32)
+    ys = np.linspace(0, diameter_mm, gs, dtype=np.float32)
+    gx, gy = np.meshgrid(xs, ys)
+
+    # Distance from center for each grid point
+    dist = np.sqrt((gx - r) ** 2 + (gy - r) ** 2)
+
+    # Circular alpha: inside the circle
+    inside = dist <= r
+
+    # Ring Z offset on the grid — built into the relief so the grid mesh
+    # produces vertical walls at the ring edges.
+    ring_offset = np.zeros((gs, gs), dtype=np.float32)
+    if ring_width_mm > 0 and ring_height_mm > 0:
+        edge_dist = r - dist  # distance from perimeter
+        in_ring = (edge_dist >= 0) & (edge_dist <= ring_width_mm)
+        t = np.clip(edge_dist / ring_width_mm, 0, 1)
+        chamfer_frac = 0.35
+        # Flat top for most of ring, smoothstep drop at inner edge.
+        # Smoothstep has zero derivative at endpoints — no spikes.
+        inner_zone = t > (1.0 - chamfer_frac)
+        inner_t = np.clip((1.0 - t) / chamfer_frac, 0, 1)
+        profile = np.where(inner_zone,
+                           inner_t * inner_t * (3.0 - 2.0 * inner_t),
+                           1.0)
+        ring_offset = np.where(in_ring, ring_height_mm * profile, 0)
+
+    # Build relief arrays
+    relief_top = np.full((gs, gs), z_top, dtype=np.float32) + ring_offset
+    if emboss_relief is not None:
+        # Mask emboss to inside ring interior
+        if ring_width_mm > 0:
+            emboss_mask = (dist <= (r - ring_width_mm)) & inside
+        else:
+            emboss_mask = inside
+        relief_top = np.where(emboss_mask, relief_top + emboss_relief, relief_top)
+
+    if mirror_bottom:
+        relief_bot = np.full((gs, gs), z_bot, dtype=np.float32) - ring_offset
+        if emboss_relief is not None:
+            # Flip emboss horizontally for bottom so it reads correctly from both sides
+            emboss_bot = np.fliplr(emboss_relief)
+            if ring_width_mm > 0:
+                emboss_mask_bot = (dist <= (r - ring_width_mm)) & inside
+            else:
+                emboss_mask_bot = inside
+            relief_bot = np.where(emboss_mask_bot, relief_bot - emboss_bot, relief_bot)
+    else:
+        relief_bot = np.full((gs, gs), z_bot, dtype=np.float32)
+
+    # Zero out outside circle
+    relief_top[~inside] = 0
+    relief_bot[~inside] = 0
+
+    # --- Adaptive surface meshing: merge flat blocks, keep detail elsewhere ---
+    top_faces, kept_top = _make_surface_faces(gx, gy, relief_top, inside,
+                                               flip=False)
+    bot_faces, kept_bot = _make_surface_faces(gx, gy, relief_bot, inside,
+                                               flip=True)
+
+    # Union of kept quads from both surfaces for wall generation
+    kept_grid = kept_top | kept_bot
+    wall_face_list = []
+
+    def build_wall_geo(r0, c0, r1, c1, flip=False):
+        t0 = np.column_stack([gx[r0, c0], gy[r0, c0], relief_top[r0, c0]])
+        t1 = np.column_stack([gx[r1, c1], gy[r1, c1], relief_top[r1, c1]])
+        b0 = np.column_stack([gx[r0, c0], gy[r0, c0], relief_bot[r0, c0]])
+        b1 = np.column_stack([gx[r1, c1], gy[r1, c1], relief_bot[r1, c1]])
+        nn = t0.shape[0]
+        w_arr = np.zeros((nn * 2, 3, 3), dtype=np.float32)
+        if flip:
+            w_arr[0::2, 0] = t0; w_arr[0::2, 1] = b0; w_arr[0::2, 2] = t1
+            w_arr[1::2, 0] = t1; w_arr[1::2, 1] = b0; w_arr[1::2, 2] = b1
+        else:
+            w_arr[0::2, 0] = t0; w_arr[0::2, 1] = t1; w_arr[0::2, 2] = b0
+            w_arr[1::2, 0] = t1; w_arr[1::2, 1] = b1; w_arr[1::2, 2] = b0
+        return w_arr
+
+    # Edge-based boundary detection (same approach as depth_to_stl)
+    kg_pad = np.pad(kept_grid, ((1, 1), (1, 1)), constant_values=False)
+    # Horizontal edges
+    h_rows = np.arange(gs)
+    h_cols = np.arange(gs - 1)
+    hr, hc = np.meshgrid(h_rows, h_cols, indexing='ij')
+    above = kg_pad[hr, hc + 1]
+    below = kg_pad[hr + 1, hc + 1]
+    top_b = below & ~above
+    bi, bj = np.where(top_b)
+    if bi.size > 0:
+        wall_face_list.append(build_wall_geo(bi, bj, bi, bj + 1, flip=True))
+    bot_b = above & ~below
+    bi, bj = np.where(bot_b)
+    if bi.size > 0:
+        wall_face_list.append(build_wall_geo(bi, bj, bi, bj + 1, flip=False))
+    # Vertical edges
+    v_rows = np.arange(gs - 1)
+    v_cols = np.arange(gs)
+    vr, vc = np.meshgrid(v_rows, v_cols, indexing='ij')
+    qleft  = kg_pad[vr + 1, vc]
+    qright = kg_pad[vr + 1, vc + 1]
+    left_b = qright & ~qleft
+    bi, bj = np.where(left_b)
+    if bi.size > 0:
+        wall_face_list.append(build_wall_geo(bi, bj, bi + 1, bj, flip=False))
+    right_b = qleft & ~qright
+    bi, bj = np.where(right_b)
+    if bi.size > 0:
+        wall_face_list.append(build_wall_geo(bi, bj, bi + 1, bj, flip=True))
+
+    all_faces = np.concatenate([top_faces, bot_faces] + wall_face_list)
+
+    print(f"[Mesh] top={top_faces.shape[0]:,} bot={bot_faces.shape[0]:,} "
+          f"wall={sum(w.shape[0] for w in wall_face_list):,} "
+          f"total={all_faces.shape[0]:,}", flush=True)
+
+    # Scale to mm (coordinates are already in mm)
+    return all_faces.astype(np.float32)
 
 
 def depth_to_stl(depth_array, height_div_width=0.5, max_dimension=512, alpha=None,
@@ -1095,13 +1601,14 @@ def depth_to_stl(depth_array, height_div_width=0.5, max_dimension=512, alpha=Non
         t1 = np.column_stack([gx[r1, c1], gy[r1, c1], relief[r1, c1]])
         b0 = np.column_stack([gx[r0, c0], gy[r0, c0], bot_z[r0, c0]])
         b1 = np.column_stack([gx[r1, c1], gy[r1, c1], bot_z[r1, c1]])
+        # Check if ANY segment has a real gap; skip entire wall if none do.
+        # Don't filter individual segments — that breaks strip connectivity.
         gap0 = relief[r0, c0] - bot_z[r0, c0]
         gap1 = relief[r1, c1] - bot_z[r1, c1]
-        kp = (gap0 > 0.01) | (gap1 > 0.01)
-        if not np.any(kp):
+        has_gap = (gap0 > 0.01) | (gap1 > 0.01)
+        if not np.any(has_gap):
             return None
-        t0, t1, b0, b1 = t0[kp], t1[kp], b0[kp], b1[kp]
-        nn = kp.sum()
+        nn = t0.shape[0]
         w_arr = np.zeros((nn * 2, 3, 3))
         if flip:
             w_arr[0::2, 0] = t0; w_arr[0::2, 1] = b0; w_arr[0::2, 2] = t1
@@ -1111,25 +1618,58 @@ def depth_to_stl(depth_array, height_div_width=0.5, max_dimension=512, alpha=Non
             w_arr[1::2, 0] = t1; w_arr[1::2, 1] = b1; w_arr[1::2, 2] = b0
         return w_arr
 
-    top_boundary = kept_grid & ~np.pad(kept_grid, ((1,0),(0,0)), constant_values=False)[:-1, :]
-    bi, bj = np.where(top_boundary)
+    # Detect boundary edges (not quads) to avoid non-manifold corners.
+    # Each boundary edge is between two vertices and belongs to exactly one
+    # kept quad. Building walls per-edge guarantees each edge is used once.
+    #
+    # Horizontal edges: between vertex (r, c) and (r, c+1).
+    # An h-edge at row r, col c is the top edge of quad (r, c) and
+    # the bottom edge of quad (r-1, c). It's a boundary if exactly one
+    # of those quads is kept.
+    # Pad kept_grid with False borders for out-of-range neighbors.
+    kg_pad = np.pad(kept_grid, ((1, 1), (1, 1)), constant_values=False)
+    # kg_pad[i+1, j+1] == kept_grid[i, j]
+    # Horizontal edge at vertex-row r, vertex-col c (spans c to c+1):
+    #   quad above = kept_grid[r-1, c] = kg_pad[r, c+1]
+    #   quad below = kept_grid[r, c]   = kg_pad[r+1, c+1]
+    # Edge exists on kept side; flip depends on which quad is kept.
+    h_rows = np.arange(h)
+    h_cols = np.arange(w - 1)
+    hr, hc = np.meshgrid(h_rows, h_cols, indexing='ij')
+    above = kg_pad[hr, hc + 1]       # quad (r-1, c)
+    below = kg_pad[hr + 1, hc + 1]   # quad (r, c)
+    # Top boundary: quad below is kept, quad above is not → wall faces outward (flip=True)
+    top_b = below & ~above
+    bi, bj = np.where(top_b)
     if bi.size > 0:
-        ww = build_wall(bi, bj, bi, bj+1, flip=True)
+        ww = build_wall(bi, bj, bi, bj + 1, flip=True)
         if ww is not None: wall_face_list.append(ww)
-    bot_boundary = kept_grid & ~np.pad(kept_grid, ((0,1),(0,0)), constant_values=False)[1:, :]
-    bi, bj = np.where(bot_boundary)
+    # Bottom boundary: quad above is kept, quad below is not → wall faces outward (flip=False)
+    bot_b = above & ~below
+    bi, bj = np.where(bot_b)
     if bi.size > 0:
-        ww = build_wall(bi+1, bj, bi+1, bj+1, flip=False)
+        ww = build_wall(bi, bj, bi, bj + 1, flip=False)
         if ww is not None: wall_face_list.append(ww)
-    left_boundary = kept_grid & ~np.pad(kept_grid, ((0,0),(1,0)), constant_values=False)[:, :-1]
-    bi, bj = np.where(left_boundary)
+
+    # Vertical edges: between vertex (r, c) and (r+1, c).
+    #   quad left  = kept_grid[r, c-1] = kg_pad[r+1, c]
+    #   quad right = kept_grid[r, c]   = kg_pad[r+1, c+1]
+    v_rows = np.arange(h - 1)
+    v_cols = np.arange(w)
+    vr, vc = np.meshgrid(v_rows, v_cols, indexing='ij')
+    qleft  = kg_pad[vr + 1, vc]       # quad (r, c-1)
+    qright = kg_pad[vr + 1, vc + 1]   # quad (r, c)
+    # Left boundary: quad right is kept, quad left is not → wall faces outward (flip=False)
+    left_b = qright & ~qleft
+    bi, bj = np.where(left_b)
     if bi.size > 0:
-        ww = build_wall(bi, bj, bi+1, bj, flip=False)
+        ww = build_wall(bi, bj, bi + 1, bj, flip=False)
         if ww is not None: wall_face_list.append(ww)
-    right_boundary = kept_grid & ~np.pad(kept_grid, ((0,0),(0,1)), constant_values=False)[:, 1:]
-    bi, bj = np.where(right_boundary)
+    # Right boundary: quad left is kept, quad right is not → wall faces outward (flip=True)
+    right_b = qleft & ~qright
+    bi, bj = np.where(right_b)
     if bi.size > 0:
-        ww = build_wall(bi, bj+1, bi+1, bj+1, flip=True)
+        ww = build_wall(bi, bj, bi + 1, bj, flip=True)
         if ww is not None: wall_face_list.append(ww)
 
     # --- Combine all faces ---
@@ -1172,6 +1712,8 @@ def touch_session(session_id):
         last_luminance.pop(sid, None)
         last_bg_removed.pop(sid, None)
         last_emboss.pop(sid, None)
+        last_alpha_raw.pop(sid, None)
+        last_raw_preview_uri.pop(sid, None)
         session_last_access.pop(sid, None)
     if expired:
         import gc
@@ -1179,59 +1721,48 @@ def touch_session(session_id):
         print(f"[cleanup] Expired {len(expired)} session(s): {expired}")
 
 
-@app.route("/api/outline_only", methods=["POST"])
-def outline_only():
-    """Extract alpha outline from image and create flat depth (blank token)."""
-    session_id = request.form.get("session_id", "default")
-    touch_session(session_id)
-    use_stored = request.form.get("use_stored", "0") == "1"
-
-    if use_stored:
-        # Use the BG-removed image stored from the previous step
-        with depth_store_lock:
-            stored = last_bg_removed.get(session_id)
-        if stored is None:
-            return jsonify(error="No background-removed image available. Remove background first."), 400
-        # stored is BGRA from OpenCV
-        raw_full = stored.copy()
-    elif "image" in request.files:
-        file = request.files["image"]
-        raw_full = decode_uploaded_image(file, target_size=2048)
-        if raw_full is None:
-            return jsonify(error="Could not decode image"), 400
-    else:
-        return jsonify(error="No image provided"), 400
-
-    # Extract alpha
+def _extract_alpha_raw(raw_full):
+    """Extract raw alpha mask from image (no smoothing)."""
     has_real_alpha = (raw_full.ndim == 3 and raw_full.shape[2] == 4
                       and not (raw_full[:, :, 3] >= 250).all())
     if has_real_alpha:
-        alpha_raw = raw_full[:, :, 3]
+        return raw_full[:, :, 3]
+    # No useful alpha channel — detect background by color.
+    if raw_full.ndim == 3:
+        gray = cv2.cvtColor(raw_full[:, :, :3], cv2.COLOR_BGR2GRAY)
     else:
-        # No useful alpha channel — detect background by color.
-        # Sample border pixels to determine background color, then threshold.
-        if raw_full.ndim == 3:
-            gray = cv2.cvtColor(raw_full[:, :, :3], cv2.COLOR_BGR2GRAY)
-        else:
-            gray = raw_full
-        h, w = gray.shape
-        # Sample background color from image border (top/bottom rows, left/right cols)
-        border = np.concatenate([gray[0, :], gray[-1, :], gray[:, 0], gray[:, -1]])
-        bg_val = float(np.median(border))
-        # Global threshold: anything far enough from background color is foreground
-        diff = np.abs(gray.astype(np.float32) - bg_val)
-        fg_mask = (diff > 30).astype(np.uint8) * 255
-        # Morphological close to bridge small gaps, then fill interior holes
-        kern = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (15, 15))
-        fg_mask = cv2.morphologyEx(fg_mask, cv2.MORPH_CLOSE, kern)
-        # Fill holes: find external contours and fill them solid
-        contours, _ = cv2.findContours(fg_mask, cv2.RETR_EXTERNAL,
-                                       cv2.CHAIN_APPROX_SIMPLE)
-        alpha_raw = np.zeros_like(fg_mask)
-        cv2.drawContours(alpha_raw, contours, -1, 255, thickness=cv2.FILLED)
+        gray = raw_full
+    border = np.concatenate([gray[0, :], gray[-1, :], gray[:, 0], gray[:, -1]])
+    bg_val = float(np.median(border))
+    diff = np.abs(gray.astype(np.float32) - bg_val)
+    fg_mask = (diff > 30).astype(np.uint8) * 255
+    kern = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (15, 15))
+    fg_mask = cv2.morphologyEx(fg_mask, cv2.MORPH_CLOSE, kern)
+    contours, _ = cv2.findContours(fg_mask, cv2.RETR_EXTERNAL,
+                                   cv2.CHAIN_APPROX_SIMPLE)
+    alpha_raw = np.zeros_like(fg_mask)
+    cv2.drawContours(alpha_raw, contours, -1, 255, thickness=cv2.FILLED)
+    return alpha_raw
 
-    # Upscale small masks so contour smoothing has enough resolution.
-    # Target at least 1024px on the longest edge for smooth curves.
+
+def _smooth_alpha(alpha_raw, epsilon_factor=0.001, chaikin_passes=4,
+                  neighbor_passes=8, blur_iterations=3):
+    """Smooth an alpha mask with configurable parameters.
+
+    Args:
+        alpha_raw: Input binary alpha mask (uint8, 0 or 255).
+        epsilon_factor: Polygon approximation tolerance as fraction of arc length.
+            0 = no approximation (keep all points), higher = more simplification.
+        chaikin_passes: Number of Chaikin corner-cutting subdivision passes (0-8).
+            Each pass rounds corners. 0 = sharp corners preserved.
+        neighbor_passes: Number of neighbor-averaging smoothing passes (0-20).
+            Higher = smoother curves but may lose detail.
+        blur_iterations: Number of Gaussian blur + re-threshold passes (0-5).
+            Rounds off remaining angular edges. 0 = no blur rounding.
+
+    Returns:
+        Smoothed alpha mask (uint8, 0 or 255), same size as input.
+    """
     orig_h, orig_w = alpha_raw.shape[:2]
     min_smooth_dim = 1024
     if max(orig_h, orig_w) < min_smooth_dim:
@@ -1243,69 +1774,184 @@ def outline_only():
         alpha_work = alpha_raw
         up_scale = 1.0
 
-    # Vector trace: extract contours, smooth, redraw as clean filled polygons.
-    # Use RETR_CCOMP to preserve interior holes (e.g. inside letters like O, A, D)
     alpha_thresh = np.where(alpha_work >= 128, 255, 0).astype(np.uint8)
     contours, hierarchy = cv2.findContours(alpha_thresh, cv2.RETR_CCOMP, cv2.CHAIN_APPROX_SIMPLE)
     alpha_mask = np.zeros_like(alpha_thresh)
     if contours and hierarchy is not None:
         smoothed_contours = []
         for cnt in contours:
-            # Simplify slightly to remove pixel noise
-            epsilon = 0.001 * cv2.arcLength(cnt, True)
-            approx = cv2.approxPolyDP(cnt, epsilon, True)
+            if epsilon_factor > 0:
+                epsilon = epsilon_factor * cv2.arcLength(cnt, True)
+                approx = cv2.approxPolyDP(cnt, epsilon, True)
+            else:
+                approx = cnt
             if len(approx) < 4:
                 smoothed_contours.append(approx)
                 continue
             pts = approx.astype(np.float32).reshape(-1, 2)
-            # Chaikin subdivision: each pass doubles point count and
-            # rounds corners by cutting them at 1/4 and 3/4 positions.
-            for _ in range(4):  # 4 passes: N pts → 16N pts
+            for _ in range(chaikin_passes):
                 n = len(pts)
                 q = np.empty((n * 2, 2), dtype=np.float32)
                 next_pts = np.roll(pts, -1, axis=0)
                 q[0::2] = 0.75 * pts + 0.25 * next_pts
                 q[1::2] = 0.25 * pts + 0.75 * next_pts
                 pts = q
-            # Additional neighbor-averaging for extra smoothness
-            for _ in range(8):
+            for _ in range(neighbor_passes):
                 prev_p = np.roll(pts, 1, axis=0)
                 next_p = np.roll(pts, -1, axis=0)
                 pts = 0.2 * prev_p + 0.6 * pts + 0.2 * next_p
             smoothed_contours.append(pts.reshape(-1, 1, 2).astype(np.int32))
         cv2.drawContours(alpha_mask, smoothed_contours, -1, 255, thickness=cv2.FILLED, hierarchy=hierarchy)
 
-    # Blur + re-threshold to round off angular corners.
-    # Scale blur kernel with image size so it's effective at any resolution.
-    pad = max(20, int(max(alpha_mask.shape) * 0.03))
-    blur_k = max(15, int(max(alpha_mask.shape) * 0.02)) | 1  # ensure odd
-    for _ in range(3):
-        padded = cv2.copyMakeBorder(alpha_mask, pad, pad, pad, pad,
-                                    cv2.BORDER_CONSTANT, value=0)
-        padded = cv2.GaussianBlur(padded, (blur_k, blur_k), 0)
-        padded = np.where(padded >= 128, 255, 0).astype(np.uint8)
-        alpha_mask = padded[pad:-pad, pad:-pad]
+    if blur_iterations > 0:
+        pad = max(20, int(max(alpha_mask.shape) * 0.03))
+        blur_k = max(15, int(max(alpha_mask.shape) * 0.02)) | 1
+        for _ in range(blur_iterations):
+            padded = cv2.copyMakeBorder(alpha_mask, pad, pad, pad, pad,
+                                        cv2.BORDER_CONSTANT, value=0)
+            padded = cv2.GaussianBlur(padded, (blur_k, blur_k), 0)
+            padded = np.where(padded >= 128, 255, 0).astype(np.uint8)
+            alpha_mask = padded[pad:-pad, pad:-pad]
 
-    # Downscale back to original resolution if we upscaled
     if up_scale > 1.0:
         alpha_mask = cv2.resize(alpha_mask, (orig_w, orig_h), interpolation=cv2.INTER_AREA)
         alpha_mask = np.where(alpha_mask >= 128, 255, 0).astype(np.uint8)
 
-    # Flat depth: uniform value inside clean alpha
+    return alpha_mask
+
+
+def _alpha_to_display(alpha_mask):
+    """Convert alpha mask to display images (colored RGBA + gray data URIs)."""
     depth = np.where(alpha_mask > 0, 255.0, 0.0).astype(np.float32)
+    cmap = matplotlib.colormaps.get_cmap('gray')
+    depth_norm = depth / 255.0
+    colored = (cmap(depth_norm)[:, :, :3] * 255).astype(np.uint8)
+    colored_rgba = np.dstack([colored, alpha_mask])
+    return depth, colored_rgba
+
+
+def _downscale_for_preview(alpha, max_dim=512):
+    """Downscale alpha mask for fast preview if larger than max_dim."""
+    h, w = alpha.shape[:2]
+    if max(h, w) <= max_dim:
+        return alpha
+    scale = max_dim / max(h, w)
+    new_w, new_h = int(w * scale), int(h * scale)
+    small = cv2.resize(alpha, (new_w, new_h), interpolation=cv2.INTER_AREA)
+    return np.where(small >= 128, 255, 0).astype(np.uint8)
+
+
+# Store raw alpha per session so preview can re-smooth without re-uploading
+last_alpha_raw = {}
+# Cache the raw outline data URI so we don't recompute it every slider change
+last_raw_preview_uri = {}
+
+
+@app.route("/api/outline_preview", methods=["POST"])
+def outline_preview():
+    """Generate outline preview with configurable smoothing for side-by-side comparison."""
+    session_id = request.form.get("session_id", "default")
+    touch_session(session_id)
+    use_stored = request.form.get("use_stored", "0") == "1"
+    include_raw = request.form.get("include_raw", "1") == "1"
+
+    # Smoothing parameters from request
+    epsilon_factor = float(request.form.get("epsilon", 0.001))
+    chaikin_passes = int(request.form.get("chaikin", 4))
+    neighbor_passes = int(request.form.get("neighbor", 8))
+    blur_iterations = int(request.form.get("blur", 3))
+
+    # Clamp values
+    epsilon_factor = max(0.0, min(0.01, epsilon_factor))
+    chaikin_passes = max(0, min(8, chaikin_passes))
+    neighbor_passes = max(0, min(20, neighbor_passes))
+    blur_iterations = max(0, min(5, blur_iterations))
+
+    # Get or extract raw alpha
+    with depth_store_lock:
+        alpha_raw = last_alpha_raw.get(session_id)
+
+    if alpha_raw is None:
+        # Need to extract from image
+        if use_stored:
+            with depth_store_lock:
+                stored = last_bg_removed.get(session_id)
+            if stored is None:
+                return jsonify(error="No background-removed image available."), 400
+            raw_full = stored.copy()
+        elif "image" in request.files:
+            file = request.files["image"]
+            raw_full = decode_uploaded_image(file, target_size=2048)
+            if raw_full is None:
+                return jsonify(error="Could not decode image"), 400
+        else:
+            return jsonify(error="No image provided"), 400
+
+        alpha_raw = _extract_alpha_raw(raw_full)
+        with depth_store_lock:
+            last_alpha_raw[session_id] = alpha_raw.copy()
+
+    # Use downscaled version for fast preview
+    alpha_preview = _downscale_for_preview(alpha_raw)
+
+    result = {}
+
+    # Only generate raw outline on first call (it never changes)
+    if include_raw:
+        with depth_store_lock:
+            cached_raw = last_raw_preview_uri.get(session_id)
+        if cached_raw:
+            result['raw_outline'] = cached_raw
+        else:
+            _, raw_rgba = _alpha_to_display(alpha_preview)
+            raw_uri = numpy_to_data_uri(raw_rgba)
+            with depth_store_lock:
+                last_raw_preview_uri[session_id] = raw_uri
+            result['raw_outline'] = raw_uri
+
+    # Generate smoothed outline at preview resolution
+    alpha_smoothed = _smooth_alpha(alpha_preview, epsilon_factor, chaikin_passes,
+                                   neighbor_passes, blur_iterations)
+    _, smoothed_rgba = _alpha_to_display(alpha_smoothed)
+    result['smoothed_outline'] = numpy_to_data_uri(smoothed_rgba)
+
+    h, w = alpha_raw.shape[:2]
+    result['width'] = w
+    result['height'] = h
+    return jsonify(result)
+
+
+@app.route("/api/outline_accept", methods=["POST"])
+def outline_accept():
+    """Accept the current smoothing settings and store the result for mask editing."""
+    session_id = request.form.get("session_id", "default")
+    touch_session(session_id)
+
+    epsilon_factor = float(request.form.get("epsilon", 0.001))
+    chaikin_passes = int(request.form.get("chaikin", 4))
+    neighbor_passes = int(request.form.get("neighbor", 8))
+    blur_iterations = int(request.form.get("blur", 3))
+
+    epsilon_factor = max(0.0, min(0.01, epsilon_factor))
+    chaikin_passes = max(0, min(8, chaikin_passes))
+    neighbor_passes = max(0, min(20, neighbor_passes))
+    blur_iterations = max(0, min(5, blur_iterations))
+
+    with depth_store_lock:
+        alpha_raw = last_alpha_raw.get(session_id)
+    if alpha_raw is None:
+        return jsonify(error="No outline to accept. Generate a preview first."), 400
+
+    alpha_mask = _smooth_alpha(alpha_raw, epsilon_factor, chaikin_passes,
+                               neighbor_passes, blur_iterations)
+    depth, colored_rgba = _alpha_to_display(alpha_mask)
 
     with depth_store_lock:
         last_depth[session_id] = depth.copy()
         last_alpha[session_id] = alpha_mask.copy()
         last_luminance[session_id] = depth.copy()
 
-    # Display
     h, w = depth.shape
-    cmap = matplotlib.colormaps.get_cmap('gray')
-    depth_norm = depth / 255.0
-    colored = (cmap(depth_norm)[:, :, :3] * 255).astype(np.uint8)
-    colored_rgba = np.dstack([colored, alpha_mask])
-
     return jsonify(
         depth_colored=numpy_to_data_uri(colored_rgba),
         depth_gray=numpy_to_data_uri(depth.astype(np.uint8)),
@@ -1313,6 +1959,245 @@ def outline_only():
         width=w, height=h,
         has_alpha=True,
     )
+
+
+@app.route("/api/outline_only", methods=["POST"])
+def outline_only():
+    """Extract alpha outline from image and create flat depth (blank token)."""
+    session_id = request.form.get("session_id", "default")
+    touch_session(session_id)
+    use_stored = request.form.get("use_stored", "0") == "1"
+
+    if use_stored:
+        with depth_store_lock:
+            stored = last_bg_removed.get(session_id)
+        if stored is None:
+            return jsonify(error="No background-removed image available. Remove background first."), 400
+        raw_full = stored.copy()
+    elif "image" in request.files:
+        file = request.files["image"]
+        raw_full = decode_uploaded_image(file, target_size=2048)
+        if raw_full is None:
+            return jsonify(error="Could not decode image"), 400
+    else:
+        return jsonify(error="No image provided"), 400
+
+    alpha_raw = _extract_alpha_raw(raw_full)
+
+    # Store raw alpha for potential later preview use
+    with depth_store_lock:
+        last_alpha_raw[session_id] = alpha_raw.copy()
+
+    alpha_mask = _smooth_alpha(alpha_raw)
+    depth, colored_rgba = _alpha_to_display(alpha_mask)
+
+    with depth_store_lock:
+        last_depth[session_id] = depth.copy()
+        last_alpha[session_id] = alpha_mask.copy()
+        last_luminance[session_id] = depth.copy()
+
+    h, w = depth.shape
+    return jsonify(
+        depth_colored=numpy_to_data_uri(colored_rgba),
+        depth_gray=numpy_to_data_uri(depth.astype(np.uint8)),
+        depth_min=0.0, depth_max=255.0,
+        width=w, height=h,
+        has_alpha=True,
+    )
+
+
+@app.route("/api/export_svg", methods=["POST"])
+def export_svg():
+    """Export the outline as an SVG file for laser cutting."""
+    session_id = request.form.get("session_id", "default")
+    touch_session(session_id)
+    output_width_mm = float(request.form.get("output_width_mm", 50))
+
+    with depth_store_lock:
+        alpha = last_alpha.get(session_id)
+    if alpha is None:
+        return jsonify(error="No outline available. Generate an outline first."), 400
+
+    alpha_bin = np.where(alpha >= 128, 255, 0).astype(np.uint8)
+    h, w = alpha_bin.shape
+
+    # Scale: map pixel coordinates to mm
+    scale = output_width_mm / w
+    svg_h = h * scale
+
+    # Find contours with hierarchy to support holes (e.g. letter O)
+    contours, hierarchy = cv2.findContours(
+        alpha_bin, cv2.RETR_CCOMP, cv2.CHAIN_APPROX_SIMPLE)
+
+    if not contours:
+        return jsonify(error="No contours found in outline."), 400
+
+    # Build SVG path data from contours
+    paths = []
+    for i, cnt in enumerate(contours):
+        if len(cnt) < 3:
+            continue
+        pts = cnt.reshape(-1, 2).astype(np.float64) * scale
+        d = f"M {pts[0,0]:.3f},{pts[0,1]:.3f}"
+        for p in pts[1:]:
+            d += f" L {p[0]:.3f},{p[1]:.3f}"
+        d += " Z"
+        paths.append(d)
+
+    # Combine all paths into one path element with fill-rule evenodd
+    # so holes are properly subtracted
+    all_d = " ".join(paths)
+
+    svg = (
+        f'<?xml version="1.0" encoding="UTF-8"?>\n'
+        f'<svg xmlns="http://www.w3.org/2000/svg" '
+        f'width="{output_width_mm:.2f}mm" height="{svg_h:.2f}mm" '
+        f'viewBox="0 0 {output_width_mm:.2f} {svg_h:.2f}">\n'
+        f'  <path d="{all_d}" fill="none" stroke="black" '
+        f'stroke-width="0.1" fill-rule="evenodd"/>\n'
+        f'</svg>\n'
+    )
+
+    buf = io.BytesIO(svg.encode('utf-8'))
+    print(f"[SVG] {len(contours)} contours, {output_width_mm}x{svg_h:.1f}mm, "
+          f"{len(svg)} bytes", flush=True)
+    return send_file(buf, mimetype="image/svg+xml",
+                     as_attachment=True, download_name="outline.svg")
+
+
+@app.route("/api/export_step_outline", methods=["POST"])
+def export_step_outline():
+    """Export the outline as a STEP file (2D flat profile) for CAD/laser/CNC."""
+    session_id = request.form.get("session_id", "default")
+    touch_session(session_id)
+    output_width_mm = float(request.form.get("output_width_mm", 50))
+    thickness_mm = float(request.form.get("thickness_mm", 0))
+    simplify = float(request.form.get("simplify", 0.001))
+    # Clamp simplify: 0 = no simplification, up to 0.05 = aggressive
+    simplify = max(0.0, min(0.05, simplify))
+
+    with depth_store_lock:
+        alpha = last_alpha.get(session_id)
+    if alpha is None:
+        return jsonify(error="No outline available. Generate an outline first."), 400
+
+    alpha_bin = np.where(alpha >= 128, 255, 0).astype(np.uint8)
+    h, w = alpha_bin.shape
+    scale = output_width_mm / w
+    svg_h = h * scale
+
+    contours, hierarchy = cv2.findContours(
+        alpha_bin, cv2.RETR_CCOMP, cv2.CHAIN_APPROX_SIMPLE)
+
+    if not contours:
+        return jsonify(error="No contours found in outline."), 400
+
+    # Simplify contours to reduce point count
+    if simplify > 0:
+        simplified = []
+        for cnt in contours:
+            epsilon = simplify * cv2.arcLength(cnt, True)
+            simplified.append(cv2.approxPolyDP(cnt, epsilon, True))
+        contours = simplified
+
+    total_pts = sum(len(c) for c in contours)
+    print(f"[STEP Outline] {len(contours)} contours, {total_pts} total points, "
+          f"simplify={simplify}", flush=True)
+
+    import cadquery as cq
+
+    # Build outer wires and hole wires from contour hierarchy
+    # hierarchy[0][i] = [next, prev, child, parent]
+    outer_wires = []  # list of (outer_pts, [hole_pts, ...])
+    if hierarchy is not None:
+        hier = hierarchy[0]
+        for i, cnt in enumerate(contours):
+            if len(cnt) < 3:
+                continue
+            parent = hier[i][3]
+            if parent >= 0:
+                continue  # This is a hole, skip (handled by parent)
+            pts = cnt.reshape(-1, 2).astype(np.float64) * scale
+            # Flip Y so origin is bottom-left (CAD convention)
+            pts[:, 1] = svg_h - pts[:, 1]
+            holes = []
+            child = hier[i][2]
+            while child >= 0:
+                hcnt = contours[child]
+                if len(hcnt) >= 3:
+                    hpts = hcnt.reshape(-1, 2).astype(np.float64) * scale
+                    hpts[:, 1] = svg_h - hpts[:, 1]
+                    holes.append(hpts)
+                child = hier[child][0]
+            outer_wires.append((pts, holes))
+
+    if not outer_wires:
+        return jsonify(error="No valid contours found."), 400
+
+    # Build CadQuery workplane with outer profiles and holes
+    result = None
+    for outer_pts, holes in outer_wires:
+        # Build outer wire
+        wp = cq.Workplane("XY")
+        edges = []
+        for j in range(len(outer_pts)):
+            p0 = outer_pts[j]
+            p1 = outer_pts[(j + 1) % len(outer_pts)]
+            edges.append(
+                cq.Edge.makeLine(
+                    cq.Vector(float(p0[0]), float(p0[1]), 0),
+                    cq.Vector(float(p1[0]), float(p1[1]), 0),
+                )
+            )
+        outer_wire = cq.Wire.assembleEdges(edges)
+        face = cq.Face.makeFromWires(outer_wire)
+
+        # Cut holes
+        for hpts in holes:
+            h_edges = []
+            for j in range(len(hpts)):
+                p0 = hpts[j]
+                p1 = hpts[(j + 1) % len(hpts)]
+                h_edges.append(
+                    cq.Edge.makeLine(
+                        cq.Vector(float(p0[0]), float(p0[1]), 0),
+                        cq.Vector(float(p1[0]), float(p1[1]), 0),
+                    )
+                )
+            hole_wire = cq.Wire.assembleEdges(h_edges)
+            face = cq.Face.makeFromWires(outer_wire, [hole_wire])
+
+        if thickness_mm > 0:
+            # Extrude to make a solid
+            solid = cq.Solid.extrudeLinear(face, cq.Vector(0, 0, thickness_mm))
+            if result is None:
+                result = cq.Workplane("XY").newObject([solid])
+            else:
+                result = result.add(cq.Workplane("XY").newObject([solid]))
+        else:
+            # Just the 2D face
+            if result is None:
+                result = cq.Workplane("XY").newObject([face])
+            else:
+                result = result.add(cq.Workplane("XY").newObject([face]))
+
+    # Export to STEP
+    import tempfile
+    with tempfile.NamedTemporaryFile(suffix='.step', delete=False) as tmp:
+        tmp_path = tmp.name
+    cq.exporters.export(result, tmp_path, exportType="STEP")
+    buf = io.BytesIO()
+    with open(tmp_path, 'rb') as f:
+        buf.write(f.read())
+    os.unlink(tmp_path)
+    buf.seek(0)
+
+    mode = "3D solid" if thickness_mm > 0 else "2D profile"
+    print(f"[STEP Outline] {len(outer_wires)} contour(s), "
+          f"{output_width_mm:.1f}x{svg_h:.1f}mm, {mode}, "
+          f"{buf.getbuffer().nbytes/1024:.0f}KB", flush=True)
+    return send_file(buf, mimetype="application/step",
+                     as_attachment=True, download_name="outline.step")
 
 
 @app.route("/api/upload_original", methods=["POST"])
@@ -1393,8 +2278,11 @@ def upload_emboss():
 
     with depth_store_lock:
         last_emboss[session_id] = heightmap
-    # Return preview
-    preview_uri = numpy_to_data_uri(heightmap.clip(0, 255).astype(np.uint8))
+    # Return RGBA preview so the positioning canvas can see the token outline
+    # through the sticker's transparent regions.
+    gray = heightmap.clip(0, 255).astype(np.uint8)
+    preview_rgba = np.dstack([gray, gray, gray, emboss_alpha])
+    preview_uri = numpy_to_data_uri(preview_rgba)
     return jsonify(uploaded=True, shape=list(heightmap.shape), preview=preview_uri,
                    mode=mode)
 
@@ -1934,15 +2822,148 @@ def generate_stl():
 
     _t_save = _time.time()
 
+    output_format = request.form.get("format", "stl")
     buf = io.BytesIO()
-    write_binary_stl(buf, faces)
+    if output_format == "3mf":
+        write_3mf(buf, faces)
+        mimetype = "application/vnd.ms-package.3dmanufacturing-3dmodel+xml"
+        filename = "depth_model.3mf"
+    elif output_format == "step":
+        write_step(buf, faces)
+        mimetype = "application/step"
+        filename = "depth_model.step"
+    else:
+        write_binary_stl(buf, faces)
+        mimetype = "application/octet-stream"
+        filename = "depth_model.stl"
     buf.seek(0)
     _t_done = _time.time()
     print(f"[STL] depth={depth.shape} max_dim={max_dim} faces={faces.shape[0]:,} | "
           f"blend={_t_mesh-_t_start:.3f}s mesh={_t_save-_t_mesh:.3f}s save={_t_done-_t_save:.3f}s "
-          f"total={_t_done-_t_start:.3f}s size={buf.tell()/1024:.0f}KB")
-    return send_file(buf, mimetype="application/octet-stream",
-                     as_attachment=True, download_name="depth_model.stl")
+          f"total={_t_done-_t_start:.3f}s format={output_format}")
+    return send_file(buf, mimetype=mimetype,
+                     as_attachment=True, download_name=filename)
+
+
+@app.route("/api/geometric_stl", methods=["POST"])
+def geometric_stl():
+    """Generate an STL for a geometric shape (circle) with smooth trig walls."""
+    session_id = request.form.get("session_id", "default")
+    touch_session(session_id)
+    diameter_mm = float(request.form.get("diameter_mm", 38))
+    thickness_mm = float(request.form.get("thickness_mm", 3))
+    dome_type = request.form.get("dome_type", "off")
+    dome_height_mm = float(request.form.get("dome_height", 0))
+    ring_width_mm = float(request.form.get("ring_width", 0))
+    ring_height_mm = float(request.form.get("ring_height", 0))
+    mirror_bottom = request.form.get("mirror_bottom", "0") == "1"
+
+    # Emboss params
+    emboss_depth_mm = float(request.form.get("emboss_depth", 0))
+    emboss_invert = request.form.get("emboss_invert", "0") == "1"
+    emboss_smooth = float(request.form.get("emboss_smooth", 0))
+    emboss_scale = float(request.form.get("emboss_scale", 100))
+    emboss_offset_x = float(request.form.get("emboss_offset_x", 0))
+    emboss_offset_y = float(request.form.get("emboss_offset_y", 0))
+
+    grid_size = int(request.form.get("max_dimension", 1024))
+    print(f"[Geometric STL] diameter={diameter_mm}mm thickness={thickness_mm}mm grid={grid_size} "
+          f"dome={dome_type}/{dome_height_mm} ring={ring_width_mm}/{ring_height_mm} "
+          f"mirror={mirror_bottom} emboss_depth={emboss_depth_mm}", flush=True)
+
+    # Build emboss relief grid (same resolution as the disc mesh grid)
+    emboss_relief = None
+    with depth_store_lock:
+        emboss = last_emboss.get(session_id)
+    if emboss is not None and emboss_depth_mm > 0:
+        emb = emboss.astype(np.float32)
+        if emboss_invert:
+            emb = emb.max() - emb
+        e_min, e_max = emb.min(), emb.max()
+        if e_max > e_min:
+            emb = (emb - e_min) / (e_max - e_min)
+        else:
+            emb = np.zeros_like(emb)
+        # Crop to non-zero content
+        nz_mask = emb > 0.01
+        nz_rows = np.where(nz_mask.any(axis=1))[0]
+        nz_cols = np.where(nz_mask.any(axis=0))[0]
+        if nz_rows.size > 0 and nz_cols.size > 0:
+            emb = emb[nz_rows[0]:nz_rows[-1]+1, nz_cols[0]:nz_cols[-1]+1]
+        if emboss_smooth > 0:
+            ks = int(np.ceil(emboss_smooth * 3)) * 2 + 1
+            emb = cv2.GaussianBlur(emb, (ks, ks), emboss_smooth)
+
+        r = diameter_mm / 2.0
+        inner_r = r - ring_width_mm if ring_width_mm > 0 else r
+
+        # Scale emboss to fit inner area, preserving aspect ratio
+        scale_f = emboss_scale / 100.0
+        emb_h, emb_w = emb.shape
+        fit_px = int(grid_size * inner_r * 2 / diameter_mm)  # inner area in grid pixels
+        fit_scale = fit_px / max(emb_h, emb_w, 1) * scale_f
+        scaled_w = max(int(emb_w * fit_scale), 1)
+        scaled_h = max(int(emb_h * fit_scale), 1)
+        emb_scaled = cv2.resize(emb, (scaled_w, scaled_h), interpolation=cv2.INTER_AREA)
+
+        # Place centered on grid (with user offset)
+        emboss_relief = np.zeros((grid_size, grid_size), dtype=np.float32)
+        off_x_px = int(emboss_offset_x / 100.0 * fit_px)
+        off_y_px = int(emboss_offset_y / 100.0 * fit_px)
+        cx_px = grid_size // 2 + off_x_px
+        cy_px = grid_size // 2 + off_y_px
+        py0 = cy_px - scaled_h // 2
+        px0 = cx_px - scaled_w // 2
+        sy0, sx0 = max(0, -py0), max(0, -px0)
+        dy0, dx0 = max(0, py0), max(0, px0)
+        copy_h = min(scaled_h - sy0, grid_size - dy0)
+        copy_w = min(scaled_w - sx0, grid_size - dx0)
+        if copy_h > 0 and copy_w > 0:
+            emboss_relief[dy0:dy0+copy_h, dx0:dx0+copy_w] = \
+                emb_scaled[sy0:sy0+copy_h, sx0:sx0+copy_w]
+        emboss_relief *= emboss_depth_mm
+
+    if emboss_relief is not None:
+        print(f"[Emboss] shape={emboss_relief.shape} "
+              f"min={emboss_relief.min():.4f} max={emboss_relief.max():.4f} "
+              f"nonzero={np.count_nonzero(emboss_relief):,}", flush=True)
+    else:
+        print("[Emboss] None — no emboss image uploaded", flush=True)
+
+    faces = geometric_circle_stl(diameter_mm, thickness_mm,
+                                  grid_size=grid_size,
+                                  mirror_bottom=mirror_bottom,
+                                  ring_width_mm=ring_width_mm,
+                                  ring_height_mm=ring_height_mm,
+                                  emboss_relief=emboss_relief)
+
+    # Apply dome AFTER mesh generation. Ring is already built into the
+    # relief grid (gives vertical walls from the grid mesh).
+    if dome_type in ('cosine', 'gaussian') and dome_height_mm > 0:
+        faces = apply_dome_to_faces(faces, dome_type, dome_height_mm,
+                                    mirror_bottom=mirror_bottom)
+
+    output_format = request.form.get("format", "stl")
+    buf = io.BytesIO()
+    if output_format == "3mf":
+        write_3mf(buf, faces)
+        mimetype = "application/vnd.ms-package.3dmanufacturing-3dmodel+xml"
+        filename = "circle_token.3mf"
+    elif output_format == "step":
+        write_step(buf, faces)
+        mimetype = "application/step"
+        filename = "circle_token.step"
+    else:
+        write_binary_stl(buf, faces)
+        mimetype = "application/octet-stream"
+        filename = "circle_token.stl"
+    file_size = buf.tell()
+    buf.seek(0)
+    print(f"[Geometric STL] faces={faces.shape[0]:,} size={file_size/1024:.0f}KB "
+          f"format={output_format} "
+          f"z_range={faces[:,:,2].min():.2f}-{faces[:,:,2].max():.2f}", flush=True)
+    return send_file(buf, mimetype=mimetype,
+                     as_attachment=True, download_name=filename)
 
 
 HTML_PAGE = r"""<!DOCTYPE html>
@@ -2045,73 +3066,77 @@ input[type=file] { display: none; }
 .info-bar span { white-space: nowrap; }
 .outline-mode .depth-only { display: none; }
 .outline-mode .outline-only-field { display: flex !important; }
+.geometric-mode .depth-only { display: none; }
+.geometric-mode .outline-only-field { display: flex !important; }
+.geometric-mode .geo-hide { display: none !important; }
+
+/* Tabs */
+.tab-bar {
+  display: flex; gap: 0; margin-bottom: 20px;
+  border-bottom: 2px solid #334155;
+}
+.tab-btn {
+  background: none; border: none; border-bottom: 2px solid transparent;
+  margin-bottom: -2px; padding: 10px 20px; font-size: 14px; font-weight: 600;
+  color: #64748b; cursor: pointer; transition: all 0.2s;
+}
+.tab-btn:hover { color: #94a3b8; }
+.tab-btn.active { color: #818cf8; border-bottom-color: #818cf8; }
+.tab-content { display: none; }
+.tab-content.active { display: block; }
 </style>
 </head>
 <body>
 
 <div class="nav">
   <h1>Depth Anything V2</h1>
-  <span class="badge">CPU</span>
+  <span class="badge">__DEVICE_LABEL__</span>
 </div>
 
 <div class="container">
-  <!-- Hidden controls for depth inference (advanced mode) -->
-  <div class="controls" id="advancedControls" style="display:none;">
-    <div class="control-group">
-      <label>Model</label>
-      <select id="model">
-        <option value="vits">Small (fast)</option>
-        <option value="vitb">Base (balanced)</option>
-        <option value="vitl">Large (best quality)</option>
-      </select>
-    </div>
-    <div class="control-group">
-      <label>Colormap</label>
-      <select id="colormap">
-        <option value="Spectral_r">Spectral</option>
-        <option value="inferno">Inferno</option>
-        <option value="magma">Magma</option>
-        <option value="viridis">Viridis</option>
-        <option value="plasma">Plasma</option>
-        <option value="turbo">Turbo</option>
-        <option value="gray">Grayscale</option>
-      </select>
-    </div>
-    <div class="control-group">
-      <label>Input Size</label>
-      <select id="input_size">
-        <option value="308">Low (fast)</option>
-        <option value="518" selected>Medium</option>
-        <option value="784">High</option>
-        <option value="1022">Max (slow)</option>
-      </select>
-    </div>
-    <div class="control-group">
-      <label>Flatten Gradients</label>
-      <select id="flatten">
-        <option value="0">Off</option>
-        <option value="1">Light</option>
-        <option value="2">Medium</option>
-        <option value="3">Heavy</option>
-      </select>
-    </div>
-    <div class="control-group">
-      <label>Equalize Brightness</label>
-      <select id="equalize">
-        <option value="0">Off</option>
-        <option value="1" selected>On</option>
-      </select>
-    </div>
-    <button class="btn" id="runBtn" onclick="runInference()">Generate Depth Map</button>
+  <!-- Tab bar -->
+  <div class="tab-bar">
+    <button class="tab-btn active" onclick="switchTab('token')">Token Maker</button>
+    <button class="tab-btn" onclick="switchTab('uv')">UV Layer Separation</button>
+    <button class="tab-btn" onclick="switchTab('depth')">Depth Map</button>
   </div>
 
-  <!-- Step 1: Upload Image -->
-  <div class="drop-zone" id="dropZone" onclick="document.getElementById('fileInput').click()">
+  <!-- ==================== TAB: Token Maker ==================== -->
+  <div class="tab-content active" id="tab-token">
+  <div id="geoEntryBtn" style="display:none;"></div>
+
+  <!-- Step 0: Upload Image for Token -->
+  <div class="drop-zone" id="tokenDropZone" onclick="document.getElementById('tokenFileInput').click()" style="margin-bottom:16px;">
     <div class="big">&#128247;</div>
-    <p>Drop an image here or click to browse</p>
-    <input type="file" id="fileInput" accept="image/*,.svg">
+    <p>Upload your image to create a token</p>
+    <p style="font-size:13px; margin-top:4px; color:#64748b;">Drop an image here or click to browse — background will be removed automatically</p>
+    <input type="file" id="tokenFileInput" accept="image/*,.svg" style="display:none;">
   </div>
 
+  <div style="text-align:center; margin-bottom:16px; color:#64748b; font-size:14px; font-weight:600; text-transform:uppercase; letter-spacing:1px;">— or —</div>
+
+  <!-- Geometric Token Panel -->
+  <div id="geoPanel" class="stl-panel" style="background:#1e293b; border-radius:12px; border:1px solid #334155; padding:20px;">
+    <div style="display:flex; justify-content:space-between; align-items:center; margin-bottom:12px;">
+      <h3 style="font-size:15px; color:#f1f5f9;">Geometric Token</h3>
+    </div>
+    <div style="display:flex; flex-wrap:wrap; gap:16px; align-items:end;">
+      <div class="control-group">
+        <label>Shape</label>
+        <select id="geoShape" style="background:#0f172a; border:1px solid #334155; border-radius:8px; color:#e2e8f0; padding:8px 12px; font-size:14px;">
+          <option value="circle">Circle</option>
+        </select>
+      </div>
+      <div class="control-group">
+        <label>Diameter (mm)</label>
+        <input type="number" id="geoDiameter" value="38" min="5" max="200" step="1" style="background:#0f172a; border:1px solid #334155; border-radius:8px; color:#e2e8f0; padding:8px 12px; font-size:14px; width:100px;">
+      </div>
+    </div>
+  </div>
+
+  </div><!-- /tab-token early close for shared workflow steps -->
+
+  <!-- Shared workflow: visible regardless of active tab -->
   <div class="status" id="status"></div>
 
   <!-- Step 2: Remove Background -->
@@ -2135,16 +3160,92 @@ input[type=file] { display: none; }
       </div>
     </div>
     <div id="step2Next" style="display:none; margin-top:12px; border-top:1px solid #334155; padding-top:12px;">
-      <button class="btn" onclick="generateOutlinePipeline()" style="background:#4ade80; color:#0f172a;">Next: Generate Outline</button>
+      <button class="btn" onclick="openOutlinePreview()" style="background:#4ade80; color:#0f172a;">Next: Generate Outline</button>
+    </div>
+  </div>
+
+  <!-- Step 2.5: Outline Preview & Smoothing Controls -->
+  <div id="outlinePreviewStep" class="stl-panel" style="display:none; margin-top:16px; background:#1e293b; border-radius:12px; border:1px solid #334155; padding:20px;">
+    <h3 style="font-size:15px; color:#f1f5f9; margin-bottom:12px;">Outline Smoothing</h3>
+    <p style="font-size:12px; color:#94a3b8; margin-bottom:16px;">Adjust smoothing to preserve sharp corners or soften edges. Compare original vs smoothed outline.</p>
+
+    <!-- Presets -->
+    <div style="display:flex; gap:8px; margin-bottom:16px; flex-wrap:wrap;">
+      <button class="btn-outline" onclick="applyOutlinePreset('sharp')" id="presetSharp">Sharp</button>
+      <button class="btn-outline" onclick="applyOutlinePreset('medium')" id="presetMedium">Medium</button>
+      <button class="btn-outline" onclick="applyOutlinePreset('smooth')" id="presetSmooth" style="border-color:#818cf8; color:#818cf8;">Smooth (default)</button>
+      <button class="btn-outline" onclick="applyOutlinePreset('extra-smooth')" id="presetExtraSmooth">Extra Smooth</button>
+    </div>
+
+    <!-- Sliders -->
+    <div style="display:flex; flex-wrap:wrap; gap:16px; margin-bottom:16px;">
+      <div class="control-group" style="min-width:200px; flex:1;">
+        <label>Corner Rounding (Chaikin): <span id="chaikinLabel">4</span></label>
+        <input type="range" id="chaikinSlider" min="0" max="8" step="1" value="4" style="width:100%; accent-color:#818cf8;" oninput="document.getElementById('chaikinLabel').textContent=this.value; debouncePreview()">
+        <div style="display:flex; justify-content:space-between; font-size:10px; color:#64748b;"><span>Sharp</span><span>Rounded</span></div>
+      </div>
+      <div class="control-group" style="min-width:200px; flex:1;">
+        <label>Curve Smoothing: <span id="neighborLabel">8</span></label>
+        <input type="range" id="neighborSlider" min="0" max="20" step="1" value="8" style="width:100%; accent-color:#818cf8;" oninput="document.getElementById('neighborLabel').textContent=this.value; debouncePreview()">
+        <div style="display:flex; justify-content:space-between; font-size:10px; color:#64748b;"><span>Detailed</span><span>Smooth</span></div>
+      </div>
+      <div class="control-group" style="min-width:200px; flex:1;">
+        <label>Edge Blur Passes: <span id="blurLabel">3</span></label>
+        <input type="range" id="blurSlider" min="0" max="5" step="1" value="3" style="width:100%; accent-color:#818cf8;" oninput="document.getElementById('blurLabel').textContent=this.value; debouncePreview()">
+        <div style="display:flex; justify-content:space-between; font-size:10px; color:#64748b;"><span>Crisp</span><span>Soft</span></div>
+      </div>
+      <div class="control-group" style="min-width:200px; flex:1;">
+        <label>Simplification: <span id="epsilonLabel">0.001</span></label>
+        <input type="range" id="epsilonSlider" min="0" max="0.01" step="0.0005" value="0.001" style="width:100%; accent-color:#818cf8;" oninput="document.getElementById('epsilonLabel').textContent=parseFloat(this.value).toFixed(4); debouncePreview()">
+        <div style="display:flex; justify-content:space-between; font-size:10px; color:#64748b;"><span>All points</span><span>Simplified</span></div>
+      </div>
+    </div>
+
+    <!-- Zoom controls -->
+    <div style="display:flex; gap:8px; align-items:center; margin-bottom:8px; justify-content:center;">
+      <button class="btn-outline" onclick="previewZoom(-1)" style="padding:4px 12px; font-size:16px;">-</button>
+      <span id="previewZoomLabel" style="font-size:12px; color:#94a3b8; min-width:50px; text-align:center;">100%</span>
+      <button class="btn-outline" onclick="previewZoom(1)" style="padding:4px 12px; font-size:16px;">+</button>
+      <button class="btn-outline" onclick="previewZoomReset()" style="padding:4px 8px; font-size:11px;">Reset</button>
+      <span style="font-size:11px; color:#64748b; margin-left:8px;">Scroll to zoom, drag to pan</span>
+    </div>
+
+    <!-- Side-by-side comparison -->
+    <div style="display:flex; gap:16px; justify-content:center; flex-wrap:wrap; margin-bottom:16px;">
+      <div style="flex:1; min-width:200px; text-align:center;">
+        <p style="font-size:12px; color:#94a3b8; margin-bottom:4px; font-weight:600;">Original (Raw)</p>
+        <div id="previewRawWrap" class="preview-viewport" style="overflow:hidden; height:350px; border-radius:8px; border:2px solid #f87171; background:repeating-conic-gradient(#1a1a2e 0% 25%, #16213e 0% 50%) 50%/20px 20px; cursor:grab; position:relative;">
+          <img id="previewRaw" style="transform-origin:0 0; pointer-events:none; max-width:none;">
+        </div>
+      </div>
+      <div style="flex:1; min-width:200px; text-align:center;">
+        <p style="font-size:12px; color:#94a3b8; margin-bottom:4px; font-weight:600;">Smoothed (Preview)</p>
+        <div id="previewSmoothedWrap" class="preview-viewport" style="overflow:hidden; height:350px; border-radius:8px; border:2px solid #4ade80; background:repeating-conic-gradient(#1a1a2e 0% 25%, #16213e 0% 50%) 50%/20px 20px; cursor:grab; position:relative;">
+          <img id="previewSmoothed" style="transform-origin:0 0; pointer-events:none; max-width:none;">
+          <div id="previewSpinner" style="display:none; position:absolute; top:50%; left:50%; transform:translate(-50%,-50%); z-index:2;"><span class="spinner"></span></div>
+        </div>
+      </div>
+    </div>
+
+    <div style="display:flex; gap:12px; border-top:1px solid #334155; padding-top:12px;">
+      <button class="btn" onclick="acceptOutline()" style="background:#4ade80; color:#0f172a; flex:1;">Accept &amp; Continue to Mask Edit</button>
     </div>
   </div>
 
   <!-- Step 3: Outline + Mask Edit -->
   <div id="step3" class="stl-panel" style="display:none; margin-top:16px; background:#1e293b; border-radius:12px; border:1px solid #334155; padding:20px;">
     <h3 style="font-size:15px; color:#f1f5f9; margin-bottom:12px;">Step 2: Edit Mask</h3>
-    <div style="text-align:center; margin-bottom:16px;">
-      <div style="position:relative; display:inline-block;">
-        <img id="depthImg" style="max-height:400px; border-radius:8px; border:1px solid #334155; background:repeating-conic-gradient(#1a1a2e 0% 25%, #16213e 0% 50%) 50%/20px 20px;">
+    <!-- Mask zoom controls -->
+    <div style="display:flex; gap:8px; align-items:center; margin-bottom:8px; justify-content:center;">
+      <button class="btn-outline" onclick="maskZoom(-1)" style="padding:4px 12px; font-size:16px;">-</button>
+      <span id="maskZoomLabel" style="font-size:12px; color:#94a3b8; min-width:50px; text-align:center;">100%</span>
+      <button class="btn-outline" onclick="maskZoom(1)" style="padding:4px 12px; font-size:16px;">+</button>
+      <button class="btn-outline" onclick="maskZoomReset()" style="padding:4px 8px; font-size:11px;">Reset</button>
+      <span style="font-size:11px; color:#64748b; margin-left:8px;">Scroll to zoom, drag to pan (hold Shift to pan while editing)</span>
+    </div>
+    <div id="maskViewport" style="overflow:hidden; height:400px; border-radius:8px; border:1px solid #334155; background:repeating-conic-gradient(#1a1a2e 0% 25%, #16213e 0% 50%) 50%/20px 20px; cursor:grab; position:relative; margin-bottom:16px;">
+      <div id="maskInner" style="transform-origin:0 0; position:absolute; top:0; left:0; display:inline-block;">
+        <img id="depthImg" style="display:block; max-height:400px;" onload="maskZoomReset()">
         <canvas id="paintCanvas" style="position:absolute; top:0; left:0; width:100%; height:100%; cursor:crosshair; display:none;"></canvas>
       </div>
     </div>
@@ -2169,6 +3270,9 @@ input[type=file] { display: none; }
       <p style="font-size:12px; color:#64748b; margin-top:8px;">Paint to add or remove areas from the mask. Green = add solid area, Red = erase/cut hole.</p>
     </div>
     <div class="info-bar" id="infoBar"></div>
+    <div style="margin-top:10px;">
+      <button class="btn-outline" onclick="downloadImage('depthImg', 'depth_map.png')" style="font-size:12px;">Download Depth Map Image</button>
+    </div>
   </div>
 
   <!-- Step 4: STL Export (shown after outline is generated) -->
@@ -2278,18 +3382,25 @@ input[type=file] { display: none; }
           <label>Peak Clip: <span id="clipLabel">100%</span></label>
           <input type="range" id="stlPeakClip" min="50" max="100" step="1" value="100" style="width:120px; accent-color:#818cf8;" oninput="document.getElementById('clipLabel').textContent=this.value+'%'">
         </div>
-        <div class="control-group">
+        <div class="control-group geo-hide">
           <label>Output Units</label>
           <select id="stlUnits" style="background:#0f172a; border:1px solid #334155; border-radius:8px; color:#e2e8f0; padding:8px 12px; font-size:14px;" onchange="document.getElementById('stlWidthMmGroup').style.display = this.value === 'mm' ? '' : 'none';">
             <option value="relative" selected>Relative (pixels)</option>
             <option value="mm">Millimeters (mm)</option>
           </select>
         </div>
-        <div class="control-group" id="stlWidthMmGroup" style="display:none;">
+        <div class="control-group geo-hide" id="stlWidthMmGroup" style="display:none;">
           <label>Output Width (mm)</label>
           <input type="number" id="stlWidthMm" value="50" min="1" max="1000" step="1" style="background:#0f172a; border:1px solid #334155; border-radius:8px; color:#e2e8f0; padding:8px 12px; font-size:14px; width:100px;">
         </div>
-        <button class="btn" id="stlBtn" onclick="downloadSTL()">Download STL</button>
+        <div class="control-group">
+          <label>Format</label>
+          <select id="stlFormat" style="background:#0f172a; border:1px solid #334155; border-radius:8px; color:#e2e8f0; padding:8px 12px; font-size:14px;">
+            <option value="3mf" selected>3MF (compact)</option>
+            <option value="stl">STL (universal)</option>
+            <option value="step">STEP (CAD editable)</option>
+          </select>
+        </div>
       </div>
 
       <!-- Emboss Image Section -->
@@ -2368,11 +3479,24 @@ input[type=file] { display: none; }
         </div>
         <button class="btn-outline" onclick="savePreset()">Save</button>
       </div>
+
+      <!-- Generate button -->
+      <div style="margin-top:16px; border-top:1px solid #334155; padding-top:16px; display:flex; gap:12px;">
+        <button class="btn" id="stlBtn" onclick="downloadSTL()" style="flex:1; padding:12px; font-size:16px;">Generate</button>
+        <button class="btn" id="svgBtn" onclick="downloadSVG()" style="padding:12px 20px; font-size:14px; background:#4ade80; color:#0f172a; display:none;">SVG Outline</button>
+        <button class="btn" id="stepBtn" onclick="downloadSTEPOutline()" style="padding:12px 20px; font-size:14px; background:#fbbf24; color:#0f172a; display:none;">STEP Outline</button>
+        <div id="stepSimplifyGroup" style="display:none; align-items:center; gap:6px;">
+          <label style="white-space:nowrap; font-size:11px;">Detail: <span id="stepSimplifyLabel">0.001</span></label>
+          <input type="range" id="stepSimplify" min="0" max="0.02" step="0.001" value="0.001" style="width:100px; accent-color:#fbbf24;" oninput="document.getElementById('stepSimplifyLabel').textContent=parseFloat(this.value).toFixed(3)">
+          <span style="font-size:10px; color:#64748b;">Low = more detail, High = smaller file</span>
+        </div>
+      </div>
     </div>
   </div>
 
-  <!-- UV Layer Separation -->
-  <div class="stl-panel" style="margin-top:16px; background:#1e293b; border-radius:12px; border:1px solid #334155; padding:20px;">
+  <!-- ==================== TAB: UV Layer Separation ==================== -->
+  <div class="tab-content" id="tab-uv">
+  <div class="stl-panel" style="background:#1e293b; border-radius:12px; border:1px solid #334155; padding:20px;">
     <h3 style="font-size:15px; color:#f1f5f9; margin-bottom:12px;">UV Print Layer Separation</h3>
     <div style="display:flex; flex-wrap:wrap; gap:16px; align-items:end;">
       <div class="control-group">
@@ -2425,20 +3549,150 @@ input[type=file] { display: none; }
     </div>
     <p style="font-size:12px; color:#64748b; margin-top:10px;">Pyramid mode: Layer 1 = full token (base), each layer above is a smaller subset. Click to select lets you pick exactly which feature is the top layer.</p>
   </div>
+  </div><!-- /tab-uv -->
 
-  <!-- Advanced mode toggle -->
-  <div style="margin-top:16px; text-align:center;">
-    <button class="btn-outline" onclick="toggleAdvanced()" id="advToggleBtn" style="font-size:12px;">Show Advanced (Depth Map Mode)</button>
+  <!-- ==================== TAB: Depth Map ==================== -->
+  <div class="tab-content" id="tab-depth">
+  <div class="controls" id="advancedControls" style="">
+    <div class="control-group">
+      <label>Model</label>
+      <select id="model">
+        <option value="vits">Small (fast)</option>
+        <option value="vitb">Base (balanced)</option>
+        <option value="vitl">Large (best quality)</option>
+      </select>
+    </div>
+    <div class="control-group">
+      <label>Colormap</label>
+      <select id="colormap">
+        <option value="Spectral_r">Spectral</option>
+        <option value="inferno">Inferno</option>
+        <option value="magma">Magma</option>
+        <option value="viridis">Viridis</option>
+        <option value="plasma">Plasma</option>
+        <option value="turbo">Turbo</option>
+        <option value="gray">Grayscale</option>
+      </select>
+    </div>
+    <div class="control-group">
+      <label>Input Size</label>
+      <select id="input_size">
+        <option value="308">Low (fast)</option>
+        <option value="518" selected>Medium</option>
+        <option value="784">High</option>
+        <option value="1022">Max (slow)</option>
+      </select>
+    </div>
+    <div class="control-group">
+      <label>Flatten Gradients</label>
+      <select id="flatten">
+        <option value="0">Off</option>
+        <option value="1">Light</option>
+        <option value="2">Medium</option>
+        <option value="3">Heavy</option>
+      </select>
+    </div>
+    <div class="control-group">
+      <label>Equalize Brightness</label>
+      <select id="equalize">
+        <option value="0">Off</option>
+        <option value="1" selected>On</option>
+      </select>
+    </div>
+    <button class="btn" id="runBtn" onclick="runInference()">Generate Depth Map</button>
   </div>
+
+  <div class="drop-zone" id="dropZone" onclick="document.getElementById('fileInput').click()">
+    <div class="big">&#128247;</div>
+    <p>Upload your image to generate a depth map</p>
+    <p style="font-size:13px; margin-top:8px;">Drop an image here or click to browse</p>
+    <p style="font-size:12px; color:#64748b; margin-top:12px;">Or use the <a href="#" onclick="event.stopPropagation(); switchTab('token');" style="color:#818cf8; text-decoration:none;">Token Maker</a> tab to create a geometric token</p>
+    <input type="file" id="fileInput" accept="image/*,.svg">
+  </div>
+  </div><!-- /tab-depth -->
 </div>
 
 <script>
 let selectedFile = null;
+const BASE = window.location.pathname.replace(/\/$/, '');
 const sessionId = Math.random().toString(36).slice(2);
+let isGeometricMode = true; // Token Maker is the default tab
 
-// --- Drop Zone ---
+// --- Tab switching ---
+function switchTab(name) {
+  document.querySelectorAll('.tab-content').forEach(el => el.classList.remove('active'));
+  document.querySelectorAll('.tab-btn').forEach(el => el.classList.remove('active'));
+  document.getElementById('tab-' + name).classList.add('active');
+  // Highlight the clicked tab button
+  document.querySelectorAll('.tab-btn').forEach(el => {
+    if (el.textContent.toLowerCase().includes(name === 'token' ? 'token' : name === 'uv' ? 'uv' : 'depth')) {
+      el.classList.add('active');
+    }
+  });
+  // Set geometric mode state
+  if (name === 'token') {
+    isGeometricMode = true;
+    enterGeometricMode();
+  } else {
+    isGeometricMode = false;
+    // Hide shared workflow panels when leaving Token Maker,
+    // but only if not actively processing
+    const statusEl = document.getElementById('status');
+    const isProcessing = statusEl.classList.contains('processing');
+    if (!isProcessing) {
+      const stlPanel = document.getElementById('stlPanel');
+      if (stlPanel) stlPanel.style.display = 'none';
+      const resultsEl = document.getElementById('results');
+      if (resultsEl) { resultsEl.style.display = 'none'; resultsEl.classList.remove('show'); }
+      document.getElementById('step2').style.display = 'none';
+      document.getElementById('step3').style.display = 'none';
+      statusEl.textContent = '';
+    }
+  }
+}
+
+function enterGeometricMode() {
+  isGeometricMode = true;
+  document.getElementById('geoPanel').style.display = '';
+  document.getElementById('svgBtn').style.display = 'none';
+  document.getElementById('stepBtn').style.display = 'none';
+  // Show STL panel with geometric-mode class
+  const stlPanel = document.getElementById('stlPanel');
+  if (stlPanel) {
+    stlPanel.style.display = '';
+    stlPanel.classList.add('geometric-mode');
+    stlPanel.classList.add('outline-mode');
+  }
+  const resultsEl = document.getElementById('results');
+  if (resultsEl) {
+    resultsEl.style.display = '';
+    resultsEl.classList.add('show');
+  }
+  document.getElementById('status').textContent = 'Configure your geometric token and generate the file.';
+}
+
+function exitGeometricMode() {
+  // Switch to depth map tab
+  switchTab('depth');
+}
+
+// --- Drop Zones ---
 const dropZone = document.getElementById('dropZone');
 const fileInput = document.getElementById('fileInput');
+
+// Token Maker drop zone — shares the same selectFile pipeline
+const tokenDropZone = document.getElementById('tokenDropZone');
+const tokenFileInput = document.getElementById('tokenFileInput');
+
+['dragenter','dragover'].forEach(e => tokenDropZone.addEventListener(e, ev => { ev.preventDefault(); tokenDropZone.classList.add('dragover'); }));
+['dragleave','drop'].forEach(e => tokenDropZone.addEventListener(e, ev => { ev.preventDefault(); tokenDropZone.classList.remove('dragover'); }));
+tokenDropZone.addEventListener('drop', ev => {
+  const f = ev.dataTransfer.files[0];
+  if (f && f.type.startsWith('image/')) selectFile(f);
+});
+tokenFileInput.addEventListener('change', () => {
+  if (tokenFileInput.files[0]) selectFile(tokenFileInput.files[0]);
+});
 
 ['dragenter','dragover'].forEach(e => dropZone.addEventListener(e, ev => { ev.preventDefault(); dropZone.classList.add('dragover'); }));
 ['dragleave','drop'].forEach(e => dropZone.addEventListener(e, ev => { ev.preventDefault(); dropZone.classList.remove('dragover'); }));
@@ -2456,7 +3710,21 @@ function selectFile(f) {
   selectedFile = f;
   const url = URL.createObjectURL(f);
   document.getElementById('origImg').src = url;
-  // Reset pipeline
+
+  // Check which tab is active
+  const depthTabActive = document.getElementById('tab-depth').classList.contains('active');
+
+  if (depthTabActive) {
+    // Depth Map tab: skip BG removal, go straight to depth inference
+    document.getElementById('step2').style.display = 'none';
+    document.getElementById('step3').style.display = 'none';
+    document.getElementById('results').style.display = 'none';
+    document.getElementById('advancedControls').style.display = '';
+    document.getElementById('status').textContent = f.name + ' selected — click Generate Depth Map';
+    return;
+  }
+
+  // Token Maker tab: show BG removal pipeline
   document.getElementById('step2').style.display = 'block';
   document.getElementById('bgPreview').style.display = 'none';
   document.getElementById('step2Next').style.display = 'none';
@@ -2504,7 +3772,7 @@ async function removeBgPipeline() {
   fd.append('session_id', sessionId);
 
   try {
-    const r = await fetch('/api/remove_bg', { method: 'POST', body: fd });
+    const r = await fetch(BASE + '/api/remove_bg', { method: 'POST', body: fd });
     const data = await r.json();
     if (data.error) {
       statusEl.className = 'status';
@@ -2535,77 +3803,286 @@ function downloadBgRemoved() {
   a.click();
 }
 
-// --- Skip BG: send transparent image directly to outline ---
+// --- Outline preview state ---
+let outlinePreviewSource = 'stored'; // 'stored' or 'file'
+let previewDebounceTimer = null;
+let rawOutlineLoaded = false; // track whether raw image is already displayed
+
+const OUTLINE_PRESETS = {
+  'sharp':        { chaikin: 0, neighbor: 0, blur: 0, epsilon: 0 },
+  'medium':       { chaikin: 2, neighbor: 4, blur: 1, epsilon: 0.0005 },
+  'smooth':       { chaikin: 4, neighbor: 8, blur: 3, epsilon: 0.001 },
+  'extra-smooth': { chaikin: 6, neighbor: 16, blur: 5, epsilon: 0.003 },
+};
+
+function applyOutlinePreset(name) {
+  const p = OUTLINE_PRESETS[name];
+  if (!p) return;
+  document.getElementById('chaikinSlider').value = p.chaikin;
+  document.getElementById('chaikinLabel').textContent = p.chaikin;
+  document.getElementById('neighborSlider').value = p.neighbor;
+  document.getElementById('neighborLabel').textContent = p.neighbor;
+  document.getElementById('blurSlider').value = p.blur;
+  document.getElementById('blurLabel').textContent = p.blur;
+  document.getElementById('epsilonSlider').value = p.epsilon;
+  document.getElementById('epsilonLabel').textContent = p.epsilon.toFixed(4);
+  // Highlight active preset
+  ['Sharp','Medium','Smooth','ExtraSmooth'].forEach(n => {
+    document.getElementById('preset'+n).style.borderColor = '#334155';
+    document.getElementById('preset'+n).style.color = '#e2e8f0';
+  });
+  const btnMap = {'sharp':'Sharp','medium':'Medium','smooth':'Smooth','extra-smooth':'ExtraSmooth'};
+  document.getElementById('preset'+btnMap[name]).style.borderColor = '#818cf8';
+  document.getElementById('preset'+btnMap[name]).style.color = '#818cf8';
+  fetchOutlinePreview();
+}
+
+function debouncePreview() {
+  // Clear active preset highlight when manually adjusting
+  ['Sharp','Medium','Smooth','ExtraSmooth'].forEach(n => {
+    document.getElementById('preset'+n).style.borderColor = '#334155';
+    document.getElementById('preset'+n).style.color = '#e2e8f0';
+  });
+  if (previewDebounceTimer) clearTimeout(previewDebounceTimer);
+  previewDebounceTimer = setTimeout(fetchOutlinePreview, 300);
+}
+
+async function fetchOutlinePreview() {
+  const spinner = document.getElementById('previewSpinner');
+  spinner.style.display = '';
+  const fd = new FormData();
+  fd.append('session_id', sessionId);
+  fd.append('chaikin', document.getElementById('chaikinSlider').value);
+  fd.append('neighbor', document.getElementById('neighborSlider').value);
+  fd.append('blur', document.getElementById('blurSlider').value);
+  fd.append('epsilon', document.getElementById('epsilonSlider').value);
+  // Only request raw outline on first call (it never changes)
+  fd.append('include_raw', rawOutlineLoaded ? '0' : '1');
+  if (outlinePreviewSource === 'stored') {
+    fd.append('use_stored', '1');
+  } else if (selectedFile && !rawOutlineLoaded) {
+    // Only send file on first call; after that the server has it cached
+    fd.append('image', selectedFile);
+  }
+  try {
+    const r = await fetch(BASE + '/api/outline_preview', { method: 'POST', body: fd });
+    const data = await r.json();
+    if (data.error) {
+      document.getElementById('status').textContent = 'Error: ' + data.error;
+      spinner.style.display = 'none';
+      return;
+    }
+    if (data.raw_outline) {
+      document.getElementById('previewRaw').src = data.raw_outline;
+      rawOutlineLoaded = true;
+    }
+    document.getElementById('previewSmoothed').src = data.smoothed_outline;
+    spinner.style.display = 'none';
+  } catch (e) {
+    document.getElementById('status').textContent = 'Error: ' + e.message;
+    spinner.style.display = 'none';
+  }
+}
+
+// Open the outline preview step (from BG removal "Next" button)
+async function openOutlinePreview() {
+  outlinePreviewSource = 'stored';
+  rawOutlineLoaded = false;
+  previewZoomReset();
+  document.getElementById('outlinePreviewStep').style.display = 'block';
+  // Reset to smooth (default) preset
+  applyOutlinePreset('smooth');
+  const statusEl = document.getElementById('status');
+  statusEl.className = 'status processing';
+  statusEl.innerHTML = '<span class="spinner"></span> Generating outline preview...';
+  await fetchOutlinePreview();
+  statusEl.className = 'status';
+  statusEl.textContent = 'Adjust smoothing and compare, then accept to continue.';
+}
+
+// Accept outline and proceed to mask edit
+async function acceptOutline() {
+  const statusEl = document.getElementById('status');
+  statusEl.className = 'status processing';
+  statusEl.innerHTML = '<span class="spinner"></span> Applying outline...';
+
+  document.getElementById('colormap').value = 'gray';
+  const fd = new FormData();
+  fd.append('session_id', sessionId);
+  fd.append('chaikin', document.getElementById('chaikinSlider').value);
+  fd.append('neighbor', document.getElementById('neighborSlider').value);
+  fd.append('blur', document.getElementById('blurSlider').value);
+  fd.append('epsilon', document.getElementById('epsilonSlider').value);
+
+  try {
+    const r = await fetch(BASE + '/api/outline_accept', { method: 'POST', body: fd });
+    const data = await r.json();
+    if (data.error) {
+      statusEl.className = 'status';
+      statusEl.textContent = 'Error: ' + data.error;
+      return;
+    }
+    document.getElementById('depthImg').src = data.depth_colored;
+    document.getElementById('infoBar').innerHTML =
+      `<span><b>Size:</b> ${data.width} × ${data.height}</span>` +
+      `<span><b>Mode:</b> Outline (blank token)</span>`;
+    isGeometricMode = false;
+    document.getElementById('step3').style.display = 'block';
+    document.getElementById('results').style.display = 'block';
+    document.getElementById('stlPanel').style.display = 'block';
+    document.getElementById('stlPanel').classList.add('outline-mode');
+    document.getElementById('stlPanel').classList.remove('geometric-mode');
+    document.getElementById('stlUnits').value = 'mm';
+    document.getElementById('stlWidthMmGroup').style.display = '';
+    document.getElementById('stlFormat').value = 'stl';
+    statusEl.className = 'status';
+    statusEl.textContent = 'Outline accepted — edit the mask or export';
+    document.getElementById('svgBtn').style.display = '';
+    document.getElementById('stepBtn').style.display = '';
+    document.getElementById('stepSimplifyGroup').style.display = 'flex';
+    // Collapse preview panel
+    document.getElementById('outlinePreviewStep').style.display = 'none';
+  } catch (e) {
+    statusEl.className = 'status';
+    statusEl.textContent = 'Error: ' + e.message;
+  }
+}
+
+// --- Skip BG: send transparent image directly to outline preview ---
 async function skipBgPipeline() {
   if (!selectedFile) return;
+  outlinePreviewSource = 'file';
+  rawOutlineLoaded = false;
+  document.getElementById('outlinePreviewStep').style.display = 'block';
+  applyOutlinePreset('smooth');
   const statusEl = document.getElementById('status');
   statusEl.className = 'status processing';
-  statusEl.innerHTML = '<span class="spinner"></span> Generating outline from transparent image...';
-
-  document.getElementById('colormap').value = 'gray';
-  const fd = new FormData();
-  fd.append('image', selectedFile);
-  fd.append('session_id', sessionId);
-
-  try {
-    const r = await fetch('/api/outline_only', { method: 'POST', body: fd });
-    const data = await r.json();
-    if (data.error) {
-      statusEl.className = 'status';
-      statusEl.textContent = 'Error: ' + data.error;
-      return;
-    }
-    document.getElementById('depthImg').src = data.depth_colored;
-    document.getElementById('infoBar').innerHTML =
-      `<span><b>Size:</b> ${data.width} × ${data.height}</span>` +
-      `<span><b>Mode:</b> Outline (blank token)</span>`;
-    document.getElementById('step3').style.display = 'block';
-    document.getElementById('results').style.display = 'block';
-    document.getElementById('stlPanel').style.display = 'block';
-    document.getElementById('stlPanel').classList.add('outline-mode');
-    statusEl.className = 'status';
-    statusEl.textContent = 'Outline generated — edit the mask or export STL';
-  } catch (e) {
-    statusEl.className = 'status';
-    statusEl.textContent = 'Error: ' + e.message;
-  }
+  statusEl.innerHTML = '<span class="spinner"></span> Generating outline preview...';
+  await fetchOutlinePreview();
+  statusEl.className = 'status';
+  statusEl.textContent = 'Adjust smoothing and compare, then accept to continue.';
 }
 
-// --- Step 3: Generate Outline from stored BG-removed image ---
+// --- Step 3: Generate Outline from stored BG-removed image (legacy, now routes through preview) ---
 async function generateOutlinePipeline() {
-  const statusEl = document.getElementById('status');
-  statusEl.className = 'status processing';
-  statusEl.innerHTML = '<span class="spinner"></span> Generating outline...';
+  await openOutlinePreview();
+}
 
-  document.getElementById('colormap').value = 'gray';
-  const fd = new FormData();
-  fd.append('session_id', sessionId);
-  fd.append('use_stored', '1');
+// --- Preview zoom & pan (synced between both images) ---
+let pvZoom = 1, pvPanX = 0, pvPanY = 0;
+let pvDragging = false, pvDragStartX = 0, pvDragStartY = 0, pvPanStartX = 0, pvPanStartY = 0;
 
-  try {
-    const r = await fetch('/api/outline_only', { method: 'POST', body: fd });
-    const data = await r.json();
-    if (data.error) {
-      statusEl.className = 'status';
-      statusEl.textContent = 'Error: ' + data.error;
-      return;
-    }
-    document.getElementById('depthImg').src = data.depth_colored;
-    document.getElementById('infoBar').innerHTML =
-      `<span><b>Size:</b> ${data.width} × ${data.height}</span>` +
-      `<span><b>Mode:</b> Outline (blank token)</span>`;
-    // Show step 3 (mask edit) and step 4 (STL export)
-    document.getElementById('step3').style.display = 'block';
-    document.getElementById('results').style.display = 'block';
-    document.getElementById('stlPanel').style.display = 'block';
-    document.getElementById('stlPanel').classList.add('outline-mode');
-    statusEl.className = 'status';
-    statusEl.textContent = 'Outline generated — edit the mask or export STL';
-  } catch (e) {
-    statusEl.className = 'status';
-    statusEl.textContent = 'Error: ' + e.message;
+function pvApplyTransform() {
+  const t = `translate(${pvPanX}px, ${pvPanY}px) scale(${pvZoom})`;
+  document.getElementById('previewRaw').style.transform = t;
+  document.getElementById('previewSmoothed').style.transform = t;
+  document.getElementById('previewZoomLabel').textContent = Math.round(pvZoom * 100) + '%';
+}
+
+function previewZoom(dir) {
+  const steps = [0.5, 0.75, 1, 1.5, 2, 3, 4, 6, 8];
+  let idx = steps.indexOf(pvZoom);
+  if (idx === -1) idx = steps.findIndex(s => s >= pvZoom);
+  idx = Math.max(0, Math.min(steps.length - 1, idx + dir));
+  pvZoom = steps[idx];
+  pvApplyTransform();
+}
+
+function previewZoomReset() {
+  pvZoom = 1; pvPanX = 0; pvPanY = 0;
+  pvApplyTransform();
+}
+
+function pvHandleWheel(e) {
+  e.preventDefault();
+  const rect = e.currentTarget.getBoundingClientRect();
+  const mx = e.clientX - rect.left;
+  const my = e.clientY - rect.top;
+  const oldZoom = pvZoom;
+  const factor = e.deltaY < 0 ? 1.15 : 1 / 1.15;
+  pvZoom = Math.max(0.25, Math.min(10, pvZoom * factor));
+  // Zoom toward cursor position
+  pvPanX = mx - (mx - pvPanX) * (pvZoom / oldZoom);
+  pvPanY = my - (my - pvPanY) * (pvZoom / oldZoom);
+  pvApplyTransform();
+}
+
+function pvHandleMouseDown(e) {
+  if (e.button !== 0) return;
+  pvDragging = true;
+  pvDragStartX = e.clientX;
+  pvDragStartY = e.clientY;
+  pvPanStartX = pvPanX;
+  pvPanStartY = pvPanY;
+  e.currentTarget.style.cursor = 'grabbing';
+}
+
+function pvHandleMouseMove(e) {
+  if (!pvDragging) return;
+  pvPanX = pvPanStartX + (e.clientX - pvDragStartX);
+  pvPanY = pvPanStartY + (e.clientY - pvDragStartY);
+  pvApplyTransform();
+}
+
+function pvHandleMouseUp(e) {
+  pvDragging = false;
+  document.querySelectorAll('.preview-viewport').forEach(el => el.style.cursor = 'grab');
+}
+
+// Touch support for mobile
+let pvTouchDist = 0, pvTouchZoomStart = 1;
+function pvGetTouchDist(touches) {
+  const dx = touches[0].clientX - touches[1].clientX;
+  const dy = touches[0].clientY - touches[1].clientY;
+  return Math.sqrt(dx*dx + dy*dy);
+}
+
+function pvHandleTouchStart(e) {
+  if (e.touches.length === 1) {
+    pvDragging = true;
+    pvDragStartX = e.touches[0].clientX;
+    pvDragStartY = e.touches[0].clientY;
+    pvPanStartX = pvPanX;
+    pvPanStartY = pvPanY;
+  } else if (e.touches.length === 2) {
+    e.preventDefault();
+    pvDragging = false;
+    pvTouchDist = pvGetTouchDist(e.touches);
+    pvTouchZoomStart = pvZoom;
   }
 }
+
+function pvHandleTouchMove(e) {
+  if (e.touches.length === 1 && pvDragging) {
+    e.preventDefault();
+    pvPanX = pvPanStartX + (e.touches[0].clientX - pvDragStartX);
+    pvPanY = pvPanStartY + (e.touches[0].clientY - pvDragStartY);
+    pvApplyTransform();
+  } else if (e.touches.length === 2) {
+    e.preventDefault();
+    const dist = pvGetTouchDist(e.touches);
+    pvZoom = Math.max(0.25, Math.min(10, pvTouchZoomStart * (dist / pvTouchDist)));
+    pvApplyTransform();
+  }
+}
+
+function pvHandleTouchEnd(e) {
+  pvDragging = false;
+}
+
+// Attach events to both viewports
+document.addEventListener('DOMContentLoaded', () => {
+  document.querySelectorAll('.preview-viewport').forEach(vp => {
+    vp.addEventListener('wheel', pvHandleWheel, { passive: false });
+    vp.addEventListener('mousedown', pvHandleMouseDown);
+    vp.addEventListener('mousemove', pvHandleMouseMove);
+    vp.addEventListener('mouseup', pvHandleMouseUp);
+    vp.addEventListener('mouseleave', pvHandleMouseUp);
+    vp.addEventListener('touchstart', pvHandleTouchStart, { passive: false });
+    vp.addEventListener('touchmove', pvHandleTouchMove, { passive: false });
+    vp.addEventListener('touchend', pvHandleTouchEnd);
+  });
+});
 
 // --- Advanced mode toggle ---
 function toggleAdvanced() {
@@ -2627,7 +4104,7 @@ async function runInference() {
   const statusEl = document.getElementById('status');
   btn.disabled = true;
   statusEl.className = 'status processing';
-  statusEl.innerHTML = '<span class="spinner"></span> Processing... this may take a moment on CPU';
+  statusEl.innerHTML = '<span class="spinner"></span> Processing... this may take a moment on __DEVICE_LABEL__';
 
   const fd = new FormData();
   fd.append('image', selectedFile);
@@ -2640,7 +4117,7 @@ async function runInference() {
 
   try {
     const t0 = performance.now();
-    const r = await fetch('/api/predict', { method: 'POST', body: fd });
+    const r = await fetch(BASE + '/api/predict', { method: 'POST', body: fd });
     const elapsed = ((performance.now() - t0) / 1000).toFixed(1);
     const data = await r.json();
     if (data.error) {
@@ -2656,10 +4133,8 @@ async function runInference() {
       `<span><b>Depth range:</b> ${data.depth_min.toFixed(1)} – ${data.depth_max.toFixed(1)}</span>` +
       `<span><b>Time:</b> ${elapsed}s</span>` +
       `<span><b>Model:</b> ${document.getElementById('model').value}</span>`;
+    // Show depth image and info, but no STL export in depth-map-only mode
     document.getElementById('step3').style.display = 'block';
-    document.getElementById('results').style.display = 'block';
-    document.getElementById('stlPanel').style.display = 'block';
-    document.getElementById('stlPanel').classList.remove('outline-mode');
     statusEl.className = 'status';
     statusEl.textContent = 'Done in ' + elapsed + 's';
   } catch (e) {
@@ -2750,7 +4225,7 @@ async function uploadEmboss() {
   fd.append('session_id', sessionId);
   fd.append('emboss_mode', document.getElementById('embossMode').value);
   try {
-    const resp = await fetch('/api/upload_emboss', {method:'POST', body:fd});
+    const resp = await fetch(BASE + '/api/upload_emboss', {method:'POST', body:fd});
     const data = await resp.json();
     if (data.error) { alert(data.error); statusEl.className='status'; statusEl.textContent=''; return; }
     document.getElementById('embossPreview').src = data.preview;
@@ -2770,7 +4245,7 @@ async function uploadEmboss() {
 async function clearEmboss() {
   const fd = new FormData();
   fd.append('session_id', sessionId);
-  await fetch('/api/clear_emboss', {method:'POST', body:fd});
+  await fetch(BASE + '/api/clear_emboss', {method:'POST', body:fd});
   document.getElementById('embossPreview').style.display = 'none';
   document.getElementById('clearEmbossBtn').style.display = 'none';
   document.getElementById('embossControls').style.display = 'none';
@@ -2785,23 +4260,32 @@ async function clearEmboss() {
 function drawEmbossCanvas() {
   const canvas = document.getElementById('embossPosCanvas');
   const ctx = canvas.getContext('2d');
-  const sz = 300;
-  canvas.width = sz; canvas.height = sz;
-  ctx.clearRect(0, 0, sz, sz);
+  const maxSz = 300;
+  // Match canvas aspect ratio to token outline
+  const depthEl = document.getElementById('depthImg');
+  let cw = maxSz, ch = maxSz;
+  if (depthEl.naturalWidth && depthEl.naturalHeight) {
+    const ar = depthEl.naturalWidth / depthEl.naturalHeight;
+    if (ar >= 1) { cw = maxSz; ch = Math.round(maxSz / ar); }
+    else { ch = maxSz; cw = Math.round(maxSz * ar); }
+  }
+  canvas.width = cw; canvas.height = ch;
+  ctx.clearRect(0, 0, cw, ch);
   // Draw token mask as background
-  const depthImg = document.getElementById('depthImg');
-  if (depthImg.src) {
+  if (depthEl.src) {
     ctx.globalAlpha = 0.3;
-    ctx.drawImage(depthImg, 0, 0, sz, sz);
+    ctx.drawImage(depthEl, 0, 0, cw, ch);
     ctx.globalAlpha = 1.0;
   }
-  // Draw emboss image
+  // Draw emboss image scaled to fit canvas — matches backend logic at web_app.py:1451
+  // (fit emboss into the outline's bounding box preserving aspect ratio).
   if (embossImg) {
     const scale = parseFloat(document.getElementById('embossScale').value) / 100;
-    const ew = embossImg.width * scale * (sz / Math.max(embossImg.width, embossImg.height));
-    const eh = embossImg.height * scale * (sz / Math.max(embossImg.width, embossImg.height));
-    const ex = (sz - ew) / 2 + embossDragX;
-    const ey = (sz - eh) / 2 + embossDragY;
+    const fitScale = Math.min(cw / embossImg.width, ch / embossImg.height);
+    const ew = embossImg.width * fitScale * scale;
+    const eh = embossImg.height * fitScale * scale;
+    const ex = (cw - ew) / 2 + embossDragX;
+    const ey = (ch - eh) / 2 + embossDragY;
     ctx.globalAlpha = 0.7;
     ctx.drawImage(embossImg, ex, ey, ew, eh);
     ctx.globalAlpha = 1.0;
@@ -2810,8 +4294,8 @@ function drawEmbossCanvas() {
     ctx.strokeRect(ex, ey, ew, eh);
   }
   // Update hidden offset fields (as % of canvas = % of token)
-  document.getElementById('embossOffsetX').value = (embossDragX / sz * 100).toFixed(1);
-  document.getElementById('embossOffsetY').value = (embossDragY / sz * 100).toFixed(1);
+  document.getElementById('embossOffsetX').value = (embossDragX / cw * 100).toFixed(1);
+  document.getElementById('embossOffsetY').value = (embossDragY / ch * 100).toFixed(1);
 }
 
 function updateEmbossPos() {
@@ -2826,19 +4310,45 @@ function resetEmbossPos() {
   drawEmbossCanvas();
 }
 
-// Drag handling for emboss positioning
+// Drag + scroll-to-scale handling for emboss positioning
 (function() {
   let canvas;
+  let pinchStartDist = 0;
+  let pinchStartScale = 100;
   function getCanvas() { return document.getElementById('embossPosCanvas'); }
+
   function onDown(e) {
+    // Pinch-to-zoom: track two-finger start distance
+    if (e.touches && e.touches.length === 2) {
+      const dx = e.touches[0].clientX - e.touches[1].clientX;
+      const dy = e.touches[0].clientY - e.touches[1].clientY;
+      pinchStartDist = Math.sqrt(dx * dx + dy * dy);
+      pinchStartScale = parseFloat(document.getElementById('embossScale').value);
+      e.preventDefault();
+      return;
+    }
     embossDragging = true;
-    const r = getCanvas().getBoundingClientRect();
     const t = e.touches ? e.touches[0] : e;
     embossDragStartX = t.clientX - embossDragX;
     embossDragStartY = t.clientY - embossDragY;
     e.preventDefault();
   }
   function onMove(e) {
+    // Pinch-to-zoom
+    if (e.touches && e.touches.length === 2) {
+      const dx = e.touches[0].clientX - e.touches[1].clientX;
+      const dy = e.touches[0].clientY - e.touches[1].clientY;
+      const dist = Math.sqrt(dx * dx + dy * dy);
+      if (pinchStartDist > 0) {
+        let newScale = Math.round(pinchStartScale * (dist / pinchStartDist));
+        newScale = Math.max(10, Math.min(300, newScale));
+        document.getElementById('embossScale').value = newScale;
+        document.getElementById('embossScaleVal').textContent = newScale + '%';
+        drawEmbossCanvas();
+      }
+      e.preventDefault();
+      return;
+    }
     if (!embossDragging) return;
     const t = e.touches ? e.touches[0] : e;
     embossDragX = t.clientX - embossDragStartX;
@@ -2846,11 +4356,25 @@ function resetEmbossPos() {
     drawEmbossCanvas();
     e.preventDefault();
   }
-  function onUp() { embossDragging = false; }
+  function onUp() { embossDragging = false; pinchStartDist = 0; }
+
+  // Scroll wheel to scale
+  function onWheel(e) {
+    e.preventDefault();
+    const scaleEl = document.getElementById('embossScale');
+    let val = parseFloat(scaleEl.value);
+    val += (e.deltaY < 0 ? 5 : -5);
+    val = Math.max(10, Math.min(300, Math.round(val)));
+    scaleEl.value = val;
+    document.getElementById('embossScaleVal').textContent = val + '%';
+    drawEmbossCanvas();
+  }
+
   document.addEventListener('DOMContentLoaded', () => {
     canvas = getCanvas();
     canvas.addEventListener('mousedown', onDown);
     canvas.addEventListener('touchstart', onDown, {passive:false});
+    canvas.addEventListener('wheel', onWheel, {passive:false});
     window.addEventListener('mousemove', onMove);
     window.addEventListener('touchmove', onMove, {passive:false});
     window.addEventListener('mouseup', onUp);
@@ -2860,15 +4384,44 @@ function resetEmbossPos() {
 
 async function downloadSTL() {
   const btn = document.getElementById('stlBtn');
-  const statusEl = document.getElementById('status');
+  const btnText = btn.textContent;
   btn.disabled = true;
-  statusEl.className = 'status processing';
-  statusEl.innerHTML = '<span class="spinner"></span> Generating STL file...';
+  btn.innerHTML = '<span class="spinner"></span> Generating...';
 
-  const fd = buildSTLFormData();
+  let endpoint, fd, downloadName;
+
+  if (isGeometricMode) {
+    endpoint = BASE + '/api/geometric_stl';
+    fd = new FormData();
+    fd.append('session_id', sessionId);
+    fd.append('diameter_mm', document.getElementById('geoDiameter').value);
+    fd.append('thickness_mm', document.getElementById('stlTokenThickness').value);
+    fd.append('max_dimension', document.getElementById('stlMaxDim').value);
+    fd.append('dome_type', document.getElementById('stlDomeType').value);
+    fd.append('dome_height', document.getElementById('stlDomeHeight').value);
+    fd.append('ring_width', document.getElementById('stlRingWidth').value);
+    fd.append('ring_height', document.getElementById('stlRingHeight').value);
+    fd.append('mirror_bottom', document.getElementById('stlMirror').value);
+    fd.append('emboss_depth', document.getElementById('embossDepth').value);
+    fd.append('emboss_invert', document.getElementById('embossInvert').value);
+    fd.append('emboss_smooth', document.getElementById('embossSmooth').value);
+    fd.append('emboss_scale', document.getElementById('embossScale') ? document.getElementById('embossScale').value : '100');
+    fd.append('emboss_offset_x', document.getElementById('embossOffsetX') ? document.getElementById('embossOffsetX').value : '0');
+    fd.append('emboss_offset_y', document.getElementById('embossOffsetY') ? document.getElementById('embossOffsetY').value : '0');
+    const fmt = document.getElementById('stlFormat').value;
+    fd.append('format', fmt);
+    downloadName = 'circle_token.' + fmt;
+  } else {
+    endpoint = BASE + '/api/stl';
+    fd = buildSTLFormData();
+    const fmt2 = document.getElementById('stlFormat').value;
+    fd.append('format', fmt2);
+    const ext = fmt2 === '3mf' ? '.3mf' : fmt2 === 'step' ? '.step' : '.stl';
+    downloadName = (selectedFile ? selectedFile.name.replace(/\.[^.]+$/, '') : 'depth_model') + ext;
+  }
 
   try {
-    const r = await fetch('/api/stl', { method: 'POST', body: fd });
+    const r = await fetch(endpoint, { method: 'POST', body: fd });
     if (!r.ok) {
       const err = await r.json();
       throw new Error(err.error || 'STL generation failed');
@@ -2877,15 +4430,81 @@ async function downloadSTL() {
     const url = URL.createObjectURL(blob);
     const a = document.createElement('a');
     a.href = url;
-    const baseName = selectedFile ? selectedFile.name.replace(/\.[^.]+$/, '') : 'depth_model';
-    a.download = baseName + '.stl';
+    a.download = downloadName;
     a.click();
     URL.revokeObjectURL(url);
-    statusEl.className = 'status';
-    statusEl.textContent = 'STL downloaded!';
+    btn.textContent = btnText;
   } catch (e) {
-    statusEl.className = 'status';
-    statusEl.textContent = 'Error: ' + e.message;
+    btn.textContent = 'Error: ' + e.message;
+    setTimeout(() => { btn.textContent = btnText; }, 3000);
+  }
+  btn.disabled = false;
+}
+
+async function downloadSVG() {
+  const btn = document.getElementById('svgBtn');
+  const btnText = btn.textContent;
+  btn.disabled = true;
+  btn.innerHTML = '<span class="spinner"></span> Generating...';
+
+  const fd = new FormData();
+  fd.append('session_id', sessionId);
+  const units = document.getElementById('stlUnits').value;
+  fd.append('output_width_mm', units === 'mm' ? document.getElementById('stlWidthMm').value : '50');
+
+  try {
+    const r = await fetch(BASE + '/api/export_svg', { method: 'POST', body: fd });
+    if (!r.ok) {
+      const err = await r.json();
+      throw new Error(err.error || 'SVG generation failed');
+    }
+    const blob = await r.blob();
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement('a');
+    a.href = url;
+    a.download = (selectedFile ? selectedFile.name.replace(/\.[^.]+$/, '') : 'outline') + '.svg';
+    a.click();
+    URL.revokeObjectURL(url);
+    btn.textContent = btnText;
+  } catch (e) {
+    btn.textContent = 'Error: ' + e.message;
+    setTimeout(() => { btn.textContent = btnText; }, 3000);
+  }
+  btn.disabled = false;
+}
+
+async function downloadSTEPOutline() {
+  const btn = document.getElementById('stepBtn');
+  const btnText = btn.textContent;
+  btn.disabled = true;
+  btn.innerHTML = '<span class="spinner"></span> Generating...';
+
+  const fd = new FormData();
+  fd.append('session_id', sessionId);
+  const units = document.getElementById('stlUnits').value;
+  fd.append('output_width_mm', units === 'mm' ? document.getElementById('stlWidthMm').value : '50');
+  // Use token thickness for extrusion if set, otherwise 2D profile
+  const thicknessEl = document.getElementById('stlTokenThickness');
+  fd.append('thickness_mm', thicknessEl ? thicknessEl.value : '0');
+  fd.append('simplify', document.getElementById('stepSimplify').value);
+
+  try {
+    const r = await fetch(BASE + '/api/export_step_outline', { method: 'POST', body: fd });
+    if (!r.ok) {
+      const err = await r.json();
+      throw new Error(err.error || 'STEP generation failed');
+    }
+    const blob = await r.blob();
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement('a');
+    a.href = url;
+    a.download = (selectedFile ? selectedFile.name.replace(/\.[^.]+$/, '') : 'outline') + '.step';
+    a.click();
+    URL.revokeObjectURL(url);
+    btn.textContent = btnText;
+  } catch (e) {
+    btn.textContent = 'Error: ' + e.message;
+    setTimeout(() => { btn.textContent = btnText; }, 3000);
   }
   btn.disabled = false;
 }
@@ -2949,7 +4568,7 @@ async function separateLayers() {
   }
 
   try {
-    const r = await fetch('/api/separate_layers', { method: 'POST', body: fd });
+    const r = await fetch(BASE + '/api/separate_layers', { method: 'POST', body: fd });
     if (!r.ok) {
       const err = await r.json();
       throw new Error(err.error || 'Layer separation failed');
@@ -2972,7 +4591,7 @@ async function separateLayers() {
 
 // --- Presets (localStorage) ---
 const STL_FIELDS = ['stlRatio','stlBase','stlSmooth','stlMaxDim','stlInvert',
-                    'stlDomeType','stlDomeHeight','stlRingWidth','stlRingHeight','embossDepth','embossInvert','embossSmooth','stlMirror','stlMirrorFlip','stlEdgeTaper','stlContrast','stlDetailBlend','stlPeakClip','stlTokenThickness','stlUnits','stlWidthMm'];
+                    'stlDomeType','stlDomeHeight','stlRingWidth','stlRingHeight','embossDepth','embossInvert','embossSmooth','stlMirror','stlMirrorFlip','stlEdgeTaper','stlContrast','stlDetailBlend','stlPeakClip','stlTokenThickness','stlUnits','stlWidthMm','geoDiameter'];
 const PRESET_KEY = 'depthmap_stl_presets';
 
 function getPresets() {
@@ -3034,6 +4653,8 @@ function deletePreset() {
 
 // Load preset list on page load
 refreshPresetList();
+// Initialize Token Maker tab on load
+enterGeometricMode();
 
 // --- Background Removal ---
 // --- Mask Editor ---
@@ -3050,6 +4671,7 @@ function togglePainting() {
   const undoBtn = document.getElementById('paintUndoBtn');
 
   paintActive = !paintActive;
+  const vp = document.getElementById('maskViewport');
   if (paintActive) {
     const img = document.getElementById('depthImg');
     canvas.width = img.naturalWidth;
@@ -3060,6 +4682,7 @@ function togglePainting() {
     applyBtn.style.display = '';
     clearBtn.style.display = '';
     undoBtn.style.display = '';
+    vp.style.cursor = 'crosshair';
   } else {
     canvas.style.display = 'none';
     btn.textContent = 'Start Editing';
@@ -3067,6 +4690,7 @@ function togglePainting() {
     applyBtn.style.display = 'none';
     clearBtn.style.display = 'none';
     undoBtn.style.display = 'none';
+    vp.style.cursor = 'grab';
   }
 }
 
@@ -3084,11 +4708,124 @@ function undoPaint() {
   ctx.putImageData(paintHistory.pop(), 0, 0);
 }
 
+// --- Mask viewport zoom & pan ---
+let mzZoom = 1, mzPanX = 0, mzPanY = 0;
+let mzDragging = false, mzDragStartX = 0, mzDragStartY = 0, mzPanStartX = 0, mzPanStartY = 0;
+
+function mzApplyTransform() {
+  document.getElementById('maskInner').style.transform =
+    `translate(${mzPanX}px, ${mzPanY}px) scale(${mzZoom})`;
+  document.getElementById('maskZoomLabel').textContent = Math.round(mzZoom * 100) + '%';
+}
+
+function maskZoom(dir) {
+  const steps = [0.5, 0.75, 1, 1.5, 2, 3, 4, 6, 8];
+  let idx = steps.indexOf(mzZoom);
+  if (idx === -1) idx = steps.findIndex(s => s >= mzZoom);
+  idx = Math.max(0, Math.min(steps.length - 1, idx + dir));
+  mzZoom = steps[idx];
+  mzApplyTransform();
+}
+
+function maskZoomReset() {
+  mzZoom = 1; mzPanX = 0; mzPanY = 0;
+  mzApplyTransform();
+}
+
+(function() {
+  const vp = document.getElementById('maskViewport');
+
+  vp.addEventListener('wheel', e => {
+    e.preventDefault();
+    const rect = vp.getBoundingClientRect();
+    const mx = e.clientX - rect.left;
+    const my = e.clientY - rect.top;
+    const oldZoom = mzZoom;
+    const factor = e.deltaY < 0 ? 1.15 : 1 / 1.15;
+    mzZoom = Math.max(0.25, Math.min(10, mzZoom * factor));
+    mzPanX = mx - (mx - mzPanX) * (mzZoom / oldZoom);
+    mzPanY = my - (my - mzPanY) * (mzZoom / oldZoom);
+    mzApplyTransform();
+  }, { passive: false });
+
+  // Pan: drag when not painting, or hold Shift while painting
+  vp.addEventListener('mousedown', e => {
+    if (e.button !== 0) return;
+    if (paintActive && !e.shiftKey) return; // let paint handle it
+    mzDragging = true;
+    mzDragStartX = e.clientX;
+    mzDragStartY = e.clientY;
+    mzPanStartX = mzPanX;
+    mzPanStartY = mzPanY;
+    vp.style.cursor = 'grabbing';
+    e.preventDefault();
+  });
+
+  vp.addEventListener('mousemove', e => {
+    if (!mzDragging) return;
+    mzPanX = mzPanStartX + (e.clientX - mzDragStartX);
+    mzPanY = mzPanStartY + (e.clientY - mzDragStartY);
+    mzApplyTransform();
+  });
+
+  vp.addEventListener('mouseup', () => {
+    if (mzDragging) {
+      mzDragging = false;
+      vp.style.cursor = paintActive ? 'crosshair' : 'grab';
+    }
+  });
+  vp.addEventListener('mouseleave', () => {
+    if (mzDragging) {
+      mzDragging = false;
+      vp.style.cursor = paintActive ? 'crosshair' : 'grab';
+    }
+  });
+
+  // Touch: pinch-to-zoom, single-finger pan (when not painting or two fingers)
+  let mzTouchDist = 0, mzTouchZoomStart = 1;
+  vp.addEventListener('touchstart', e => {
+    if (e.touches.length === 2) {
+      e.preventDefault();
+      const dx = e.touches[0].clientX - e.touches[1].clientX;
+      const dy = e.touches[0].clientY - e.touches[1].clientY;
+      mzTouchDist = Math.sqrt(dx*dx + dy*dy);
+      mzTouchZoomStart = mzZoom;
+      mzDragging = false;
+    } else if (e.touches.length === 1 && (!paintActive || e.target === vp)) {
+      mzDragging = true;
+      mzDragStartX = e.touches[0].clientX;
+      mzDragStartY = e.touches[0].clientY;
+      mzPanStartX = mzPanX;
+      mzPanStartY = mzPanY;
+    }
+  }, { passive: false });
+
+  vp.addEventListener('touchmove', e => {
+    if (e.touches.length === 2) {
+      e.preventDefault();
+      const dx = e.touches[0].clientX - e.touches[1].clientX;
+      const dy = e.touches[0].clientY - e.touches[1].clientY;
+      const dist = Math.sqrt(dx*dx + dy*dy);
+      mzZoom = Math.max(0.25, Math.min(10, mzTouchZoomStart * (dist / mzTouchDist)));
+      mzApplyTransform();
+    } else if (mzDragging && e.touches.length === 1) {
+      e.preventDefault();
+      mzPanX = mzPanStartX + (e.touches[0].clientX - mzDragStartX);
+      mzPanY = mzPanStartY + (e.touches[0].clientY - mzDragStartY);
+      mzApplyTransform();
+    }
+  }, { passive: false });
+
+  vp.addEventListener('touchend', () => { mzDragging = false; });
+})();
+
+// --- Paint on canvas (with zoom-aware coordinates) ---
 (function() {
   const canvas = document.getElementById('paintCanvas');
   const ctx = canvas.getContext('2d');
 
   function getCanvasPos(e) {
+    // Account for zoom transform on the inner container
     const rect = canvas.getBoundingClientRect();
     return {
       x: (e.clientX - rect.left) * canvas.width / rect.width,
@@ -3102,7 +4839,6 @@ function undoPaint() {
     ctx.globalCompositeOperation = 'source-over';
     ctx.beginPath();
     ctx.arc(pos.x, pos.y, size, 0, Math.PI * 2);
-    // Solid opaque colors for binary mask editing
     ctx.fillStyle = mode === 'add' ? 'rgba(0,255,0,0.5)' : 'rgba(255,0,0,0.5)';
     ctx.fill();
   }
@@ -3120,7 +4856,7 @@ function undoPaint() {
   }
 
   canvas.addEventListener('mousedown', e => {
-    if (!paintActive) return;
+    if (!paintActive || e.shiftKey) return; // Shift = pan mode
     paintHistory.push(ctx.getImageData(0, 0, canvas.width, canvas.height));
     if (paintHistory.length > 50) paintHistory.shift();
     paintDown = true;
@@ -3130,7 +4866,7 @@ function undoPaint() {
   });
 
   canvas.addEventListener('mousemove', e => {
-    if (!paintActive || !paintDown) return;
+    if (!paintActive || !paintDown || e.shiftKey) return;
     const pos = getCanvasPos(e);
     if (lastPaintPos) interpolateLine(lastPaintPos, pos);
     else drawCircle(pos);
@@ -3154,7 +4890,7 @@ async function applyPaint() {
   fd.append('colormap', document.getElementById('colormap').value);
 
   try {
-    const r = await fetch('/api/apply_paint', { method: 'POST', body: fd });
+    const r = await fetch(BASE + '/api/apply_paint', { method: 'POST', body: fd });
     const data = await r.json();
     if (data.error) {
       statusEl.textContent = 'Error: ' + data.error;
